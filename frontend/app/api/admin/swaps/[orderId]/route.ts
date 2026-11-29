@@ -1,73 +1,91 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { adminAuth } from '@/lib/firebase-admin';
-import { getAdminByFirebaseUid, getAdminSwapById } from '@/lib/admin-service';
-import { SIDESHIFT_CONFIG } from '../../../../../../shared/config/sideshift';
+import axios from 'axios';
+import { SIDESHIFT_CONFIG, getApiUrl, getCheckoutUrl } from '../../../../../../shared/config/sideshift';;
+import { rateLimitMiddleware, RATE_LIMITS } from '@/lib/rate-limiter';
 
-async function authenticate(req: NextRequest) {
-  const authHeader = req.headers.get('authorization');
-  if (!authHeader?.startsWith('Bearer ')) return null;
-  try {
-    const decoded = await adminAuth.verifyIdToken(authHeader.substring(7));
-    return await getAdminByFirebaseUid(decoded.uid);
-  } catch {
-    return null;
-  }
+const API_KEY = process.env.SIDESHIFT_API_KEY;
+const AFFILIATE_ID = process.env.AFFILIATE_ID;
+const FALLBACK_IP = process.env.SIDESHIFT_CLIENT_IP || '127.0.0.1';
+
+function getClientIp(req: NextRequest): string {
+  const forwardedFor = req.headers.get('x-forwarded-for');
+  return (
+    forwardedFor?.split(',')[0]?.trim() ||
+    req.headers.get('x-real-ip')?.trim() ||
+    FALLBACK_IP
+  );
 }
 
-/**
- * GET /api/admin/swaps/[orderId]
- * Returns local DB record merged with live SideShift order details.
- */
-export async function GET(
-  req: NextRequest,
-  { params }: { params: Promise<{ orderId: string }> },
-) {
+export async function POST(req: NextRequest) {
+  const rateLimitResponse = rateLimitMiddleware(req, {
+    ...RATE_LIMITS.payment,
+    message: 'Too many checkout requests. Please try again later.',
+  });
+  if (rateLimitResponse) return rateLimitResponse;
+
   try {
-    const admin = await authenticate(req);
-    if (!admin) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    const body = await req.json();
+    const { settleCoin, settleNetwork, settleAmount, settleAddress } = body ?? {};
 
-    const { orderId } = await params;
-    const localSwap = await getAdminSwapById(orderId);
-    if (!localSwap) {
-      return NextResponse.json({ error: 'Swap not found' }, { status: 404 });
+    if (!settleCoin || !settleNetwork || settleAmount === undefined || settleAmount === null || settleAmount === '' || !settleAddress) {
+      return NextResponse.json(
+        { error: 'Missing required fields: settleCoin, settleNetwork, settleAmount, settleAddress' },
+        { status: 400 }
+      );
     }
 
-    // Fetch live data from SideShift API
-    let sideshiftData: Record<string, unknown> | null = null;
-    try {
-      const res = await fetch(`${SIDESHIFT_CONFIG.BASE_URL}/orders/${orderId}`, {
-        headers: { 'Content-Type': 'application/json' },
-        next: { revalidate: 0 },
-      });
-      if (res.ok) {
-        sideshiftData = await res.json() as Record<string, unknown>;
-      }
-    } catch (e) {
-      console.warn('[Admin Swaps] SideShift fetch failed for', orderId, e);
+    const numericAmount = Number(settleAmount);
+    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
+      return NextResponse.json(
+        { error: 'settleAmount must be a positive number' },
+        { status: 400 }
+      );
     }
 
-    // Optionally fetch quote if quoteId is available
-    let quoteData: Record<string, unknown> | null = null;
-    if (localSwap.quoteId) {
-      try {
-        const qRes = await fetch(`${SIDESHIFT_CONFIG.BASE_URL}/quotes/${localSwap.quoteId}`, {
-          headers: { 'Content-Type': 'application/json' },
-          next: { revalidate: 0 },
-        });
-        if (qRes.ok) {
-          quoteData = await qRes.json() as Record<string, unknown>;
-        }
-      } catch { /* ignore */ }
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'Accept': 'application/json',
+      'x-user-ip': getClientIp(req),
+    };
+    if (API_KEY) {
+      headers['x-sideshift-secret'] = API_KEY;
     }
+
+    const payload: Record<string, string> = {
+      settleCoin: String(settleCoin).toLowerCase(),
+      settleNetwork: String(settleNetwork).toLowerCase(),
+      settleAmount: numericAmount.toString(),
+      settleAddress: String(settleAddress).trim(),
+      successUrl: SIDESHIFT_CONFIG.SUCCESS_URL,
+      cancelUrl: SIDESHIFT_CONFIG.CANCEL_URL,
+    };
+    if (AFFILIATE_ID) {
+      payload.affiliateId = AFFILIATE_ID;
+    }
+
+    const response = await axios.post(getApiUrl('checkout'), payload, {
+      headers,
+      timeout: Number(process.env.SIDESHIFT_API_TIMEOUT_MS) || 10000,
+    });
 
     return NextResponse.json({
-      success: true,
-      swap: localSwap,
-      sideshiftOrder: sideshiftData,
-      sideshiftQuote: quoteData,
+      id: response.data.id,
+      url: response.data.url || getCheckoutUrl(response.data.id),
+      settleAmount: response.data.settleAmount,
+      settleCoin: response.data.settleCoin,
     });
-  } catch (err) {
-    console.error('[Admin Swaps Detail GET]', err);
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+  } catch (error: unknown) {
+    if (axios.isAxiosError(error)) {
+      const status = error.response?.status || 502;
+      const apiMessage =
+        (error.response?.data as { error?: { message?: string }; message?: string } | undefined)?.error?.message ||
+        (error.response?.data as { message?: string } | undefined)?.message ||
+        'Failed to create checkout';
+      console.error('[SideShift Checkout API Error]', error.response?.data || error.message);
+      return NextResponse.json({ error: apiMessage }, { status });
+    }
+
+    console.error('[SideShift Checkout API Error]', error);
+    return NextResponse.json({ error: 'Internal server error while creating checkout' }, { status: 500 });
   }
 }

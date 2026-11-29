@@ -746,7 +746,7 @@ export const tradingStrategiesRelations = relations(tradingStrategies, ({ one, m
   creator: one(users, {
     fields: [tradingStrategies.creatorId],
     references: [users.id],
-  }),
+    }),
   subscriptions: many(strategySubscriptions),
   trades: many(strategyTrades),
   performance: many(strategyPerformance),

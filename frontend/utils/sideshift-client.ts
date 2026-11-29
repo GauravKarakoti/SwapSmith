@@ -4,7 +4,11 @@ import { SideShiftQuoteSchema, SideShiftCheckoutResponseSchema } from '../../sha
 import { validateDepositAddressForNetwork } from './addressValidation';
 import { z } from 'zod';
 
-const apiClient = axios.create({
+// Same-origin client for Next.js API routes
+const proxyClient = axios.create();
+
+// Direct SideShift public read client (only for public endpoints like /coins)
+const publicShiftClient = axios.create({
   baseURL: SIDESHIFT_CONFIG.BASE_URL,
 });
 
@@ -18,12 +22,12 @@ export interface SideShiftQuote {
   depositNetwork: string;
   settleCoin: string;
   settleNetwork: string;
-  depositAddress: string;
+  depositAddress?: string;
   depositAmount: string;
   settleAmount: string;
   rate: string;
-  affiliateId: string;
-  error?: { code: string; message: string; };
+  affiliateId?: string;
+  error?: { code: string; message: string };
   memo?: string;
   expiry?: string;
 }
@@ -66,11 +70,6 @@ export interface CoinPrice {
 // Zod Schemas for Runtime Validation
 // ============================================
 
-const SideShiftErrorSchema = z.object({
-  code: z.string(),
-  message: z.string(),
-});
-
 const CoinNetworkSchema: z.ZodSchema<CoinNetwork> = z.object({
   network: z.string(),
   tokenContract: z.string().optional(),
@@ -83,44 +82,27 @@ const CoinSchema = z.object({
   coin: z.string(),
   name: z.string(),
   networks: z.array(CoinNetworkSchema),
-  chainData: z.object({
-    chain: z.string(),
-    mainnet: z.boolean(),
-  }).optional(),
+  chainData: z
+    .object({
+      chain: z.string(),
+      mainnet: z.boolean(),
+    })
+    .optional(),
 });
 
-const CoinPriceSchema = z.object({
-  coin: z.string(),
-  name: z.string(),
-  network: z.string(),
-  usdPrice: z.string().optional(),
-  btcPrice: z.string().optional(),
-  available: z.boolean(),
-});
-
-// ============================================
-// Validation Helper Functions
-// ============================================
-
-/**
- * Validates API response data against a Zod schema
- * @throws Error with detailed validation issues if validation fails
- */
 function validateResponse<T>(schema: z.ZodSchema<T>, data: unknown, context: string): T {
   const result = schema.safeParse(data);
-  
   if (!result.success) {
     const issues = result.error.issues
-      .map(issue => `${issue.path.join('.')}: ${issue.message}`)
+      .map((issue) => `${issue.path.join('.')}: ${issue.message}`)
       .join('; ');
     throw new Error(`SideShift API response validation failed for ${context}: ${issues}`);
   }
-  
   return result.data;
 }
 
 // ============================================
-// API Functions with Validation
+// API Functions
 // ============================================
 
 export async function createQuote(
@@ -129,11 +111,10 @@ export async function createQuote(
   toAsset: string,
   toNetwork: string,
   amount: number,
-  _userIP: string
+  _userIP?: string
 ): Promise<SideShiftQuote> {
   try {
-    // Call backend API route instead of SideShift directly
-    const response = await apiClient.post('/api/sideshift/quote', {
+    const response = await proxyClient.post('/api/sideshift/quote', {
       depositCoin: fromAsset,
       depositNetwork: fromNetwork,
       settleCoin: toAsset,
@@ -141,25 +122,31 @@ export async function createQuote(
       depositAmount: amount,
     });
 
-    const quote = { ...response.data, id: response.data.id };
+    const quote: SideShiftQuote = { ...response.data, id: response.data.id };
 
-    // SECURITY: Validate depositAddress presence + format for the reported network
-    const addressCheck = validateDepositAddressForNetwork(quote.depositNetwork, quote.depositAddress);
-    if (!addressCheck.passed) {
-      console.error('SECURITY: SideShift quote failed deposit address validation:', {
-        quoteId: quote.id,
-        depositNetwork: quote.depositNetwork,
-        depositAddress: quote.depositAddress,
-        message: addressCheck.message,
-      });
-      throw new Error(`Invalid quote: ${addressCheck.message}. Please try again.`);
+    // Validate depositAddress whenever provided on the response
+    if (quote.depositAddress) {
+      const addressCheck = validateDepositAddressForNetwork(quote.depositNetwork, quote.depositAddress);
+      if (!addressCheck.passed) {
+        console.error('SECURITY: SideShift quote failed deposit address validation:', {
+          quoteId: quote.id,
+          depositNetwork: quote.depositNetwork,
+          depositAddress: quote.depositAddress,
+          message: addressCheck.message,
+        });
+        throw new Error(`Invalid quote: ${addressCheck.message}. Please try again.`);
+      }
     }
 
     return quote;
   } catch (error: unknown) {
     if (axios.isAxiosError(error)) {
-      const err = error as { response?: { data?: { error?: { message?: string } } } };
-      throw new Error(err.response?.data?.error?.message || 'Failed to create quote');
+      const err = error as { response?: { data?: { error?: string | { message?: string } } } };
+      const msg =
+        typeof err.response?.data?.error === 'string'
+          ? err.response.data.error
+          : err.response?.data?.error?.message;
+      throw new Error(msg || 'Failed to create quote');
     }
     throw error;
   }
@@ -170,11 +157,10 @@ export async function createCheckout(
   settleNetwork: string,
   settleAmount: number,
   settleAddress: string,
-  _userIP: string
+  _userIP?: string
 ): Promise<SideShiftCheckoutResponse> {
   try {
-    // Call backend API route instead of SideShift directly
-    const response = await apiClient.post('/api/sideshift/checkout', {
+    const response = await proxyClient.post('/api/sideshift/checkout', {
       settleCoin,
       settleNetwork,
       settleAmount,
@@ -187,12 +173,16 @@ export async function createCheckout(
       id: validatedData.id,
       url: validatedData.url || `${SIDESHIFT_CONFIG.CHECKOUT_URL}/${validatedData.id}`,
       settleAmount: validatedData.settleAmount,
-      settleCoin: validatedData.settleCoin
+      settleCoin: validatedData.settleCoin,
     };
   } catch (error: unknown) {
     if (axios.isAxiosError(error)) {
-      const err = error as { response?: { data?: { error?: { message?: string } } } };
-      throw new Error(err.response?.data?.error?.message || 'Failed to create checkout');
+      const err = error as { response?: { data?: { error?: string | { message?: string } } } };
+      const msg =
+        typeof err.response?.data?.error === 'string'
+          ? err.response.data.error
+          : err.response?.data?.error?.message;
+      throw new Error(msg || 'Failed to create checkout');
     }
     throw error;
   }
@@ -200,22 +190,19 @@ export async function createCheckout(
 
 let coinsCache: Coin[] | null = null;
 let coinsCacheTimestamp = 0;
-const CACHE_TTL = 5 * 60 * 1000; // 5 minutes
+const CACHE_TTL = 5 * 60 * 1000;
 
-/**
- * Fetches all available coins from SideShift API
- * Results are cached for 5 minutes
- */
 export async function getCoins(): Promise<Coin[]> {
   if (coinsCache && Date.now() - coinsCacheTimestamp < CACHE_TTL) {
     return coinsCache;
   }
 
   try {
-    const response = await apiClient.get(getApiUrl('coins'));
-    coinsCache = response.data;
+    const response = await publicShiftClient.get(getApiUrl('coins'));
+    const validated = validateResponse(CoinSchema.array(), response.data, 'getCoins');
+    coinsCache = validated;
     coinsCacheTimestamp = Date.now();
-    return response.data;
+    return validated;
   } catch (error: unknown) {
     if (axios.isAxiosError(error)) {
       const err = error as { response?: { data?: { error?: { message?: string } } } };
@@ -225,58 +212,48 @@ export async function getCoins(): Promise<Coin[]> {
   }
 }
 
-/**
- * Fetches prices for popular cryptocurrencies from CoinGecko API
- * Returns 15-20 coins with accurate real-time prices
- */
 export async function getCoinPrices(): Promise<CoinPrice[]> {
   try {
-    // CoinGecko mapping for coin symbols
-    const coinGeckoMap: { [key: string]: { id: string; name: string; network: string } } = {
-      'btc': { id: 'bitcoin', name: 'Bitcoin', network: 'bitcoin' },
-      'eth': { id: 'ethereum', name: 'Ethereum', network: 'ethereum' },
-      'usdt': { id: 'tether', name: 'Tether', network: 'ethereum' },
-      'bnb': { id: 'binancecoin', name: 'BNB', network: 'bsc' },
-      'usdc': { id: 'usd-coin', name: 'USD Coin', network: 'ethereum' },
-      'xrp': { id: 'ripple', name: 'XRP', network: 'ripple' },
-      'ada': { id: 'cardano', name: 'Cardano', network: 'cardano' },
-      'doge': { id: 'dogecoin', name: 'Dogecoin', network: 'dogecoin' },
-      'sol': { id: 'solana', name: 'Solana', network: 'solana' },
-      'trx': { id: 'tron', name: 'TRON', network: 'tron' },
-      'ltc': { id: 'litecoin', name: 'Litecoin', network: 'litecoin' },
-      'matic': { id: 'matic-network', name: 'Polygon', network: 'polygon' },
-      'dot': { id: 'polkadot', name: 'Polkadot', network: 'polkadot' },
-      'dai': { id: 'dai', name: 'Dai', network: 'ethereum' },
-      'avax': { id: 'avalanche-2', name: 'Avalanche', network: 'avalanche' },
-      'link': { id: 'chainlink', name: 'Chainlink', network: 'ethereum' },
-      'bch': { id: 'bitcoin-cash', name: 'Bitcoin Cash', network: 'bitcoincash' },
-      'uni': { id: 'uniswap', name: 'Uniswap', network: 'ethereum' },
-      'xlm': { id: 'stellar', name: 'Stellar', network: 'stellar' },
-      'atom': { id: 'cosmos', name: 'Cosmos', network: 'cosmos' },
+    const coinGeckoMap: Record<string, { id: string; name: string; network: string }> = {
+      btc: { id: 'bitcoin', name: 'Bitcoin', network: 'bitcoin' },
+      eth: { id: 'ethereum', name: 'Ethereum', network: 'ethereum' },
+      usdt: { id: 'tether', name: 'Tether', network: 'ethereum' },
+      bnb: { id: 'binancecoin', name: 'BNB', network: 'bsc' },
+      usdc: { id: 'usd-coin', name: 'USD Coin', network: 'ethereum' },
+      xrp: { id: 'ripple', name: 'XRP', network: 'ripple' },
+      ada: { id: 'cardano', name: 'Cardano', network: 'cardano' },
+      doge: { id: 'dogecoin', name: 'Dogecoin', network: 'dogecoin' },
+      sol: { id: 'solana', name: 'Solana', network: 'solana' },
+      trx: { id: 'tron', name: 'TRON', network: 'tron' },
+      ltc: { id: 'litecoin', name: 'Litecoin', network: 'litecoin' },
+      matic: { id: 'matic-network', name: 'Polygon', network: 'polygon' },
+      dot: { id: 'polkadot', name: 'Polkadot', network: 'polkadot' },
+      dai: { id: 'dai', name: 'Dai', network: 'ethereum' },
+      avax: { id: 'avalanche-2', name: 'Avalanche', network: 'avalanche' },
+      link: { id: 'chainlink', name: 'Chainlink', network: 'ethereum' },
+      bch: { id: 'bitcoin-cash', name: 'Bitcoin Cash', network: 'bitcoincash' },
+      uni: { id: 'uniswap', name: 'Uniswap', network: 'ethereum' },
+      xlm: { id: 'stellar', name: 'Stellar', network: 'stellar' },
+      atom: { id: 'cosmos', name: 'Cosmos', network: 'cosmos' },
     };
 
-    const coinIds = Object.values(coinGeckoMap).map(c => c.id).join(',');
+    const coinIds = Object.values(coinGeckoMap).map((c) => c.id).join(',');
 
-    // Fetch prices from CoinGecko free API
-    const response = await apiClient.get(
-      `https://api.coingecko.com/api/v3/simple/price`,
-      {
-        params: {
-          ids: coinIds,
-          vs_currencies: 'usd',
-          include_24hr_change: 'true'
-        },
-        timeout: 10000,
-      }
-    );
+    const response = await axios.get('https://api.coingecko.com/api/v3/simple/price', {
+      params: {
+        ids: coinIds,
+        vs_currencies: 'usd',
+        include_24hr_change: 'true',
+      },
+      timeout: 10000,
+    });
 
-    const priceData = response.data;
+    const priceData = response.data as Record<string, { usd?: number }>;
     const results: CoinPrice[] = [];
 
-    // Map the prices back to our coin format
     for (const [symbol, coinInfo] of Object.entries(coinGeckoMap)) {
       const price = priceData[coinInfo.id];
-      if (price && price.usd) {
+      if (price && typeof price.usd === 'number') {
         results.push({
           coin: symbol,
           name: coinInfo.name,
@@ -287,33 +264,30 @@ export async function getCoinPrices(): Promise<CoinPrice[]> {
       }
     }
 
-    // Ensure we have at least 15 coins
     if (results.length < 15) {
       throw new Error('Insufficient price data available');
     }
 
     return results;
   } catch (error: unknown) {
-    // If it's already an Error, rethrow it
     if (error instanceof Error) {
       console.error('CoinGecko API error:', error.message);
-    } else {
-      console.error('CoinGecko API error:', error);
     }
 
-    // Fallback: Try to fetch from SideShift with corrected calculation
+    // Fallback via same-origin /api/sideshift/quote proxy
     try {
       const coins = await getCoins();
       const popularCoins = ['btc', 'eth', 'usdt', 'bnb', 'usdc', 'xrp', 'ada', 'doge', 'sol', 'trx', 'ltc', 'matic', 'dot', 'dai', 'avax'];
 
       const filteredCoins = coins
-        .filter(c => popularCoins.includes(c.coin.toLowerCase()))
+        .filter((c) => popularCoins.includes(c.coin.toLowerCase()))
         .slice(0, 15);
 
       const pricesPromises = filteredCoins.map(async (coin): Promise<CoinPrice | null> => {
         try {
           const network = coin.networks[0];
-          // For stablecoins, use fixed price
+          if (!network) return null;
+
           if (['usdt', 'usdc', 'dai'].includes(coin.coin.toLowerCase())) {
             return {
               coin: coin.coin,
@@ -324,25 +298,15 @@ export async function getCoinPrices(): Promise<CoinPrice[]> {
             };
           }
 
-          const quoteResponse = await apiClient.post(
-            getApiUrl('quotes'),
-            {
-              depositCoin: coin.coin,
-              depositNetwork: network.network,
-              settleCoin: 'usdt',
-              settleNetwork: 'ethereum',
-              depositAmount: '1',
-            },
-            {
-              headers: { 'Content-Type': 'application/json' },
-              timeout: 5000,
-            }
-          );
+          const quoteResponse = await proxyClient.post('/api/sideshift/quote', {
+            depositCoin: coin.coin,
+            depositNetwork: network.network,
+            settleCoin: 'usdt',
+            settleNetwork: 'ethereum',
+            depositAmount: '1',
+          });
 
-          // Validate the quote response
           const validatedQuote = validateResponse(SideShiftQuoteSchema, quoteResponse.data, 'getCoinPrices-fallback');
-
-          // Rate is settleAmount / depositAmount, so for 1 unit it's the direct price
           const settleAmount = parseFloat(validatedQuote.settleAmount || validatedQuote.rate);
 
           if (settleAmount > 0) {
@@ -362,40 +326,26 @@ export async function getCoinPrices(): Promise<CoinPrice[]> {
 
       const prices = await Promise.all(pricesPromises);
       return prices.filter((p): p is CoinPrice => p !== null);
-    } catch (fallbackError) {
+    } catch {
       throw new Error('Failed to fetch coin prices from all sources');
     }
   }
 }
 
-/**
- * Fetches a specific coin's price
- */
 export async function getCoinPrice(coin: string, network: string): Promise<string | null> {
   try {
-    const quoteResponse = await apiClient.post(
-      getApiUrl('quotes'),
-      {
-        depositCoin: coin,
-        depositNetwork: network,
-        settleCoin: 'usdt',
-        settleNetwork: 'ethereum',
-        depositAmount: '1',
-      },
-      {
-        headers: {
-          'Content-Type': 'application/json',
-        }
-      }
-    );
+    const quoteResponse = await proxyClient.post('/api/sideshift/quote', {
+      depositCoin: coin,
+      depositNetwork: network,
+      settleCoin: 'usdt',
+      settleNetwork: 'ethereum',
+      depositAmount: '1',
+    });
 
-    // Validate the quote response
     const validatedQuote = validateResponse(SideShiftQuoteSchema, quoteResponse.data, 'getCoinPrice');
-
     const rate = parseFloat(validatedQuote.rate);
     return rate > 0 ? (1 / rate).toFixed(6) : null;
   } catch {
     return null;
   }
 }
-

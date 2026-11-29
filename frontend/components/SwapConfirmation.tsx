@@ -31,7 +31,7 @@ export interface QuoteData {
   settleAmount: string;
   settleCoin: string;
   settleNetwork: string;
-  depositAddress?: string; // Keep only the optional version
+  depositAddress?: string;
   memo?: string;
   expiry?: string;
   id?: string;
@@ -43,7 +43,7 @@ interface SwapConfirmationProps {
   onAmountChange?: (newAmount: string) => void
 }
 
-const EXPLORER_URLS: { [key: string]: string } = {
+const EXPLORER_URLS: Record<string, string> = {
   ethereum: 'https://etherscan.io',
   bitcoin: 'https://blockchain.com/explorer',
   polygon: 'https://polygonscan.com',
@@ -55,10 +55,7 @@ const EXPLORER_URLS: { [key: string]: string } = {
   solana: 'https://solscan.io',
 }
 
-const SIDESHIFT_TRACKING_URL = SIDESHIFT_CONFIG.TRACKING_URL
-
-// Map network names from your API to wagmi chain objects
-const CHAIN_MAP: { [key: string]: Chain } = {
+const CHAIN_MAP: Record<string, Chain> = {
   ethereum: mainnet,
   polygon: polygon,
   arbitrum: arbitrum,
@@ -68,7 +65,6 @@ const CHAIN_MAP: { [key: string]: Chain } = {
   base: base,
 }
 
-// Safety Check Result Interface
 interface SafetyCheckResult {
   passed: boolean
   checks: {
@@ -82,8 +78,6 @@ interface SafetyCheckResult {
 }
 
 export default function SwapConfirmation({ quote, confidence: _confidence, onAmountChange }: SwapConfirmationProps) {
-  const [copiedAddress, setCopiedAddress] = useState(false)
-  const [copiedMemo, setCopiedMemo] = useState(false)
   const [isSimulating, setIsSimulating] = useState(false)
   const [safetyCheck, setSafetyCheck] = useState<SafetyCheckResult | null>(null)
   const [walletBalance, setWalletBalance] = useState<string | null>(null)
@@ -97,7 +91,6 @@ export default function SwapConfirmation({ quote, confidence: _confidence, onAmo
   const depositChainId = CHAIN_MAP[quote.depositNetwork.toLowerCase()]?.id
   const publicClient = usePublicClient({ chainId: depositChainId })
 
-  // Clear wallet-related state when wallet disconnects
   useEffect(() => {
     if (!isConnected) {
       setWalletBalance(null)
@@ -112,9 +105,9 @@ export default function SwapConfirmation({ quote, confidence: _confidence, onAmo
 
   const handleMaxClick = async () => {
     if (walletBalance && onAmountChange) {
-      onAmountChange(walletBalance);
+      onAmountChange(walletBalance)
     } else {
-      handleFetchBalance();
+      await handleFetchBalance()
     }
   }
 
@@ -125,13 +118,10 @@ export default function SwapConfirmation({ quote, confidence: _confidence, onAmo
     }
 
     setIsLoadingBalance(true)
-
     try {
       const balance = await publicClient.getBalance({ address })
       const balanceFormatted = formatEther(balance)
-
       setWalletBalance(balanceFormatted)
-
       if (onAmountChange) {
         onAmountChange(balanceFormatted)
       }
@@ -148,98 +138,78 @@ export default function SwapConfirmation({ quote, confidence: _confidence, onAmo
     setIsSimulating(true)
 
     try {
-      const checks = {
-        address: { passed: true, message: '' },
-        network: { passed: true, message: '' },
-        balance: { passed: true, message: '' },
-        gas: { passed: true, message: '' },
-      }
+      const targetAddress = (quote.depositAddress || '').trim()
+      const addressCheck = validateDepositAddressForNetwork(quote.depositNetwork, targetAddress)
 
-      // Address validation
-      const addressCheck = validateDepositAddressForNetwork(
-        quote.depositNetwork,
-        quote.depositAddress || ''
-      )
-
-      checks.address = {
-        passed: addressCheck.passed,
-        message: addressCheck.message
-      }
-
-      // Network validation
-      if (connectedChain?.id === depositChainId) {
-        checks.network = {
-          passed: true,
-          message: `Connected to ${quote.depositNetwork}`
-        }
-      } else {
-        checks.network = {
-          passed: false,
-          message: `Wallet connected to wrong network`
-        }
+      const checks: {
+        address: { passed: boolean; message: string }
+        network: { passed: boolean; message: string }
+        balance: { passed: boolean; message: string }
+        gas: { passed: boolean; message: string; estimatedGas?: string }
+      } = {
+        address: {
+          passed: Boolean(targetAddress) && addressCheck.passed,
+          message: targetAddress ? addressCheck.message : 'Deposit address is missing',
+        },
+        network:
+          connectedChain?.id === depositChainId
+            ? { passed: true, message: `Connected to ${quote.depositNetwork}` }
+            : { passed: false, message: 'Wallet connected to wrong network' },
+        balance: { passed: false, message: 'Checking balance...' },
+        gas: { passed: false, message: 'Estimating gas...' },
       }
 
       const balance = await publicClient.getBalance({ address })
-      const requiredAmount = parseEther(quote.depositAmount)
+      const requiredAmount = parseEther(quote.depositAmount || '0')
 
-      if (balance >= requiredAmount) {
-        checks.balance = {
-          passed: true,
-          message: `Sufficient balance`
-        }
-      } else {
-        checks.balance = {
-          passed: false,
-          message: `Insufficient balance`
-        }
-      }
+      checks.balance =
+        balance >= requiredAmount
+          ? { passed: true, message: 'Sufficient native balance' }
+          : { passed: false, message: 'Insufficient native balance' }
 
       try {
+        const gasPrice = await publicClient.getGasPrice()
         const gasEstimate = await publicClient.estimateGas({
           account: address,
-          to: address,
-          value: requiredAmount
+          to: (targetAddress || address) as `0x${string}`,
+          value: requiredAmount,
         })
-
-        const gasCost = gasEstimate * BigInt(30000000000)
+        const gasCost = gasEstimate * gasPrice
 
         checks.gas = {
           passed: balance >= requiredAmount + gasCost,
-          message: `Estimated gas: ${formatEther(gasCost)}`
+          message: `Estimated gas: ${formatEther(gasCost)}`,
+          estimatedGas: formatEther(gasCost),
         }
       } catch {
         checks.gas = {
           passed: false,
-          message: 'Gas estimation failed'
+          message: 'Gas estimation failed',
         }
       }
 
-      const allPassed = Object.values(checks).every(c => c.passed)
+      const allPassed = Object.values(checks).every((c) => c.passed)
 
-      const result: SafetyCheckResult = {
+      setSafetyCheck({
         passed: allPassed,
         riskLevel: allPassed ? 'safe' : 'warning',
         overallMessage: allPassed
           ? 'All checks passed. Safe to proceed.'
           : 'Some checks failed. Proceed carefully.',
-        checks
-      }
-
-      setSafetyCheck(result)
-
+        checks,
+      })
     } catch (err) {
       console.error('Safety check failed:', err)
-
       setSafetyCheck({
         passed: false,
         riskLevel: 'warning',
         overallMessage: 'Could not complete safety checks',
         checks: {
-          address: { passed: true, message: 'Address format valid' },
-          network: { passed: true, message: 'Network reachable' },
+          address: { passed: Boolean(quote.depositAddress), message: quote.depositAddress ? 'Address present' : 'Missing address' },
+          network: { passed: Boolean(depositChainId), message: 'Network status checked' },
           balance: { passed: false, message: 'Balance check failed' },
-          gas: { passed: false, message: 'Gas estimation failed' }
-        }
+          gas: { passed: false, message: 'Gas estimation failed' },
+        },
       })
     } finally {
       setIsSimulating(false)
@@ -261,62 +231,51 @@ export default function SwapConfirmation({ quote, confidence: _confidence, onAmo
       return
     }
 
-    if (!sendTransaction) {
-      console.error('Transaction function not available.')
+    if (!sendTransaction || !address) {
       alert('Could not prepare transaction. Make sure your wallet is connected.')
       return
     }
 
-    // CRITICAL: Validate deposit address before proceeding
     const depositAddress = quote.depositAddress.trim()
-    
-    if (!depositAddress || depositAddress.length === 0) {
-      console.error('SECURITY: Empty deposit address detected')
+    if (!depositAddress) {
       alert('ERROR: Invalid deposit address. Cannot proceed.')
       return
     }
 
-    console.log('Processing swap to SideShift address:', depositAddress)
-
     const addressCheck = validateDepositAddressForNetwork(quote.depositNetwork, depositAddress)
     if (!addressCheck.passed) {
-      console.error('SECURITY: Rejected invalid deposit address from quote:', { 
-        quoteId: quote.id, 
-        depositNetwork: quote.depositNetwork, 
-        depositAddress: depositAddress 
+      console.error('SECURITY: Rejected invalid deposit address from quote:', {
+        quoteId: quote.id,
+        depositNetwork: quote.depositNetwork,
+        depositAddress,
       })
       alert(`Error: ${addressCheck.message}. Cannot proceed with swap.`)
       return
     }
 
-    // CRITICAL: Prevent sending to user's own wallet
-    if (depositAddress.toLowerCase() === address?.toLowerCase()) {
+    if (depositAddress.toLowerCase() === address.toLowerCase()) {
       console.error('SECURITY: Attempted to send funds to user\'s own address instead of SideShift!', {
         userAddress: address,
-        depositAddress: depositAddress
+        depositAddress,
       })
       alert('ERROR: Cannot send funds to your own wallet. Must send to SideShift deposit address.')
       return
     }
 
-    // CRITICAL: Verify deposit address is different from connected wallet
-    if (!address) {
-      alert('ERROR: Wallet not connected.')
-      return
-    }
-
-    let transactionDetails: {
-      to: `0x${string}`
-      value?: bigint
-      data?: `0x${string}`
-      chainId?: number
-    }
-    
     try {
       const coins = await getCoins()
       const coinInfo = coins.find((c: Coin) => c.coin.toLowerCase() === quote.depositCoin.toLowerCase())
-      const networkInfo = coinInfo?.networks.find((n: CoinNetwork) => n.network.toLowerCase() === quote.depositNetwork.toLowerCase())
+      const networkInfo = coinInfo?.networks.find(
+        (n: CoinNetwork) => n.network.toLowerCase() === quote.depositNetwork.toLowerCase()
+      )
       const isNative = !networkInfo?.tokenContract
+
+      let transactionDetails: {
+        to: `0x${string}`
+        value?: bigint
+        data?: `0x${string}`
+        chainId?: number
+      }
 
       if (!isNative && networkInfo?.tokenContract) {
         let decimals = 18
@@ -331,17 +290,8 @@ export default function SwapConfirmation({ quote, confidence: _confidence, onAmo
             console.warn('Could not fetch token decimals, defaulting to 18')
           }
         }
-        
-        const amount = parseUnits(quote.depositAmount, decimals);
 
-        // CRITICAL: ERC20 transfer - ensure we're sending to SideShift deposit address
-        console.log('Preparing ERC20 transfer:', {
-          token: networkInfo.tokenContract,
-          to: depositAddress,
-          amount: quote.depositAmount,
-          userWallet: address
-        })
-
+        const amount = parseUnits(quote.depositAmount, decimals)
         transactionDetails = {
           to: networkInfo.tokenContract as `0x${string}`,
           value: BigInt(0),
@@ -353,13 +303,6 @@ export default function SwapConfirmation({ quote, confidence: _confidence, onAmo
           chainId: depositChainId,
         }
       } else {
-        // CRITICAL: Native token transfer - ensure we're sending to SideShift deposit address
-        console.log('Preparing native token transfer:', {
-          to: depositAddress,
-          value: quote.depositAmount,
-          userWallet: address
-        })
-
         transactionDetails = {
           to: depositAddress as `0x${string}`,
           value: parseUnits(quote.depositAmount, 18),
@@ -367,18 +310,10 @@ export default function SwapConfirmation({ quote, confidence: _confidence, onAmo
         }
       }
 
-      // Final validation before sending
       if (transactionDetails.to.toLowerCase() === address.toLowerCase()) {
-        console.error('CRITICAL: Transaction target is user wallet, aborting!', transactionDetails)
-        alert('CRITICAL ERROR: Transaction would send to your own wallet. Aborting for safety.')
+        alert('CRITICAL ERROR: Transaction target is user wallet. Aborting for safety.')
         return
       }
-
-      console.log('Final transaction details:', {
-        ...transactionDetails,
-        depositAddress: depositAddress,
-        userAddress: address
-      })
 
       if (connectedChain?.id !== depositChainId) {
         if (!switchChainAsync) {
@@ -392,10 +327,10 @@ export default function SwapConfirmation({ quote, confidence: _confidence, onAmo
     } catch (e) {
       const switchError = e as Error
       console.error('Failed to switch network or send transaction:', switchError)
-      if (switchError.message.includes('User rejected the request')) {
+      if (switchError.message?.includes('User rejected the request')) {
         alert('You rejected the network switch request. Please approve it to continue.')
       } else {
-        alert('Failed to switch network. Please try again.')
+        alert('Failed to process transaction. Please try again.')
       }
     }
   }
@@ -420,7 +355,7 @@ export default function SwapConfirmation({ quote, confidence: _confidence, onAmo
   }
 
   const explorerUrl = getExplorerUrl()
-  
+
   const isTransactionBlocked =
     safetyCheck?.riskLevel === 'unsafe' ||
     securityScanResult?.riskLevel === 'critical' ||
@@ -432,24 +367,17 @@ export default function SwapConfirmation({ quote, confidence: _confidence, onAmo
         <CheckCircle className="w-12 h-12 text-green-500 mx-auto mb-2" />
         <h4 className="font-bold text-gray-900">Swap Initiated!</h4>
         <p className="text-sm text-gray-600">Track your transaction on the explorer.</p>
-        
+
         {hash && (
           <div className="mt-3 p-2 bg-gray-50 rounded-lg">
             <div className="flex items-center justify-between mb-1">
               <span className="text-xs text-gray-500">Transaction Hash:</span>
-              <CopyButton 
-                text={hash} 
-                size="sm" 
-                variant="ghost"
-                toastMessage="Transaction hash copied!"
-              />
+              <CopyButton text={hash} size="sm" variant="ghost" toastMessage="Transaction hash copied!" />
             </div>
-            <div className="text-xs font-mono text-gray-600 break-all">
-              {hash}
-            </div>
+            <div className="text-xs font-mono text-gray-600 break-all">{hash}</div>
           </div>
         )}
-        
+
         {explorerUrl && (
           <a href={explorerUrl} target="_blank" rel="noopener noreferrer" className="text-blue-600 hover:underline mt-2 block">
             View on Explorer {'>'}
@@ -492,7 +420,9 @@ export default function SwapConfirmation({ quote, confidence: _confidence, onAmo
           </div>
           <div className="flex justify-between items-end">
             <span className="text-xl font-bold text-blue-900">{quote.depositAmount}</span>
-            <span className="text-sm font-medium text-blue-700">{quote.depositCoin} ({quote.depositNetwork})</span>
+            <span className="text-sm font-medium text-blue-700">
+              {quote.depositCoin} ({quote.depositNetwork})
+            </span>
           </div>
 
           {walletBalance && !isLoadingBalance && (
@@ -513,42 +443,18 @@ export default function SwapConfirmation({ quote, confidence: _confidence, onAmo
         <div className="pt-2">
           <div className="flex justify-between items-center text-[11px] text-gray-500 mb-1 px-1">
             <span>Deposit Address</span>
-            <CopyButton 
-              text={quote.depositAddress || ''} 
-              size="sm" 
-              variant="ghost"
-              toastMessage="Deposit address copied!"
-            />
+            <CopyButton text={quote.depositAddress || ''} size="sm" variant="ghost" toastMessage="Deposit address copied!" />
           </div>
           <div className="bg-gray-50 border border-gray-200 p-2 rounded text-[10px] font-mono break-all text-gray-600">
-            {quote.depositAddress}
+            {quote.depositAddress || 'Awaiting shift deposit address...'}
           </div>
-        </div>
-
-        <div className="mt-6 flex flex-col gap-2 w-full">
-          <button
-            onClick={handleConfirm}
-            disabled={!isConnected || isPending || isTransactionBlocked}
-            className="w-full py-3 bg-gray-900 text-white rounded-lg font-bold hover:bg-black transition-all shadow-lg active:scale-[0.98] disabled:opacity-50"
-          >
-            {isPending ? 'Confirming...' : 'Confirm and Send'}
-          </button>
-          <p className="text-[10px] text-center text-gray-400">By confirming, you agree to SideShift&apos;s terms and gas fees.</p>
-          {isTransactionBlocked && (
-            <p className="text-[11px] text-center text-red-600">Transaction blocked by security checks.</p>
-          )}
         </div>
 
         {quote.memo && (
           <div className="border-t pt-3">
             <div className="flex justify-between items-start mb-2">
               <span className="text-gray-600 font-medium">Memo/Tag:</span>
-              <CopyButton 
-                text={quote.memo} 
-                size="sm" 
-                variant="ghost"
-                toastMessage="Memo copied!"
-              />
+              <CopyButton text={quote.memo} size="sm" variant="ghost" toastMessage="Memo copied!" />
             </div>
             <div className="bg-yellow-50 p-2 rounded text-xs font-mono break-all border border-yellow-200">
               Important: Include this memo
@@ -562,8 +468,7 @@ export default function SwapConfirmation({ quote, confidence: _confidence, onAmo
             <span className="text-gray-600">Quote expires:</span>
             <span className="font-medium text-red-600">
               {new Date(quote.expiry).toLocaleTimeString()} (
-              {Math.round((new Date(quote.expiry).getTime() - Date.now()) / 60000)}
-              min)
+              {Math.max(0, Math.round((new Date(quote.expiry).getTime() - Date.now()) / 60000))} min)
             </span>
           </div>
         )}
@@ -587,12 +492,12 @@ export default function SwapConfirmation({ quote, confidence: _confidence, onAmo
         {!safetyCheck ? (
           <button
             onClick={handleSimulate}
-            disabled={isSimulating}
+            disabled={isSimulating || !isConnected}
             className="w-full flex items-center justify-center gap-2 py-3 bg-blue-50 text-blue-700 border border-blue-200 rounded-lg text-sm font-medium hover:bg-blue-100 transition-colors disabled:opacity-50"
           >
             {isSimulating ? (
               <>
-                <div className="animate-spin rounded-full h-4 w-4 border-2 border-blue-700 border-t-transparent"></div>
+                <div className="animate-spin rounded-full h-4 w-4 border-2 border-blue-700 border-t-transparent" />
                 <span>Running Safety Checks...</span>
               </>
             ) : (
@@ -684,7 +589,6 @@ export default function SwapConfirmation({ quote, confidence: _confidence, onAmo
               </div>
             </div>
 
-            {/* Re-run button */}
             <button
               onClick={handleSimulate}
               disabled={isSimulating}
@@ -700,38 +604,43 @@ export default function SwapConfirmation({ quote, confidence: _confidence, onAmo
       <div className="mt-4 space-y-2">
         <button
           onClick={handleConfirm}
-          disabled={!isConnected || isPending || !address || (safetyCheck?.riskLevel === 'unsafe') || false}
-          className={`w-full py-3 rounded-lg font-medium transition-all disabled:opacity-50 disabled:cursor-not-allowed ${safetyCheck?.riskLevel === 'safe'
-            ? 'bg-gradient-to-r from-green-500 to-green-600 text-white hover:from-green-600 hover:to-green-700'
-            : safetyCheck?.riskLevel === 'warning'
-              ? 'bg-gradient-to-r from-yellow-500 to-yellow-600 text-white hover:from-yellow-600 hover:to-yellow-700'
-              : 'bg-gradient-to-r from-blue-500 to-blue-600 text-white hover:from-blue-600 hover:to-blue-700'
-            }`}
+          disabled={!isConnected || isPending || !address || !quote.depositAddress || isTransactionBlocked}
+          className={`w-full py-3 rounded-lg font-medium transition-all disabled:opacity-50 disabled:cursor-not-allowed ${
+            safetyCheck?.riskLevel === 'safe'
+              ? 'bg-gradient-to-r from-green-500 to-green-600 text-white hover:from-green-600 hover:to-green-700'
+              : safetyCheck?.riskLevel === 'warning'
+                ? 'bg-gradient-to-r from-yellow-500 to-yellow-600 text-white hover:from-yellow-600 hover:to-yellow-700'
+                : 'bg-gradient-to-r from-blue-500 to-blue-600 text-white hover:from-blue-600 hover:to-blue-700'
+          }`}
         >
-          {isPending ? 'Check Your Wallet...' : safetyCheck?.riskLevel === 'unsafe' ? 'Transaction Blocked (Unsafe)' : 'Confirm and Send'}
+          {isPending
+            ? 'Check Your Wallet...'
+            : isTransactionBlocked
+              ? 'Transaction Blocked (Security Risk)'
+              : 'Confirm and Send'}
         </button>
+
+        {isTransactionBlocked && (
+          <p className="text-[11px] text-center text-red-600">
+            Transaction blocked by safety or security scan checks.
+          </p>
+        )}
 
         {explorerUrl && !isSuccess && (
           <button
             onClick={() => window.open(explorerUrl, '_blank', 'noopener,noreferrer')}
             className="w-full flex items-center justify-center gap-2 py-2 text-gray-600 hover:text-gray-800 transition-colors text-sm border border-gray-300 rounded-lg hover:border-gray-400"
           >
-            View Deposit Address <ExternalLink className="w-3 h-3" />
+            View on Explorer <ExternalLink className="w-3 h-3" />
           </button>
         )}
 
         <div className="flex gap-2 text-xs">
-          <button
-            onClick={() => window.open(SIDESHIFT_CONFIG.HELP_URL, '_blank')}
-            className="text-blue-600 hover:text-blue-800"
-          >
+          <button onClick={() => window.open(SIDESHIFT_CONFIG.HELP_URL, '_blank')} className="text-blue-600 hover:text-blue-800">
             Need help?
           </button>
           <span className="text-gray-400">•</span>
-          <button
-            onClick={() => window.open(SIDESHIFT_CONFIG.FAQ_URL, '_blank')}
-            className="text-blue-600 hover:text-blue-800"
-          >
+          <button onClick={() => window.open(SIDESHIFT_CONFIG.FAQ_URL, '_blank')} className="text-blue-600 hover:text-blue-800">
             FAQ
           </button>
         </div>
