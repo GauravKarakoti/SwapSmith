@@ -31,25 +31,25 @@ export class DCAScheduler {
     try {
       const now = new Date();
 
-      const schedules = await db.select().from(dcaSchedules)
+      const dueSchedules = await db
+        .select()
+        .from(dcaSchedules)
         .where(and(eq(dcaSchedules.isActive, 1), lte(dcaSchedules.nextExecutionAt, now)));
 
-      if (schedules.length > 0) {
-        const lockTime = new Date();
-        lockTime.setMinutes(lockTime.getMinutes() + MAX_PROCESSING_TIME_MINUTES);
-        const ids = schedules.map(s => s.id);
-        
-        await db.update(dcaSchedules)
+      if (dueSchedules.length > 0) {
+        const lockTime = new Date(Date.now() + MAX_PROCESSING_TIME_MINUTES * 60 * 1000);
+        const ids = dueSchedules.map((s) => s.id);
+
+        await db
+          .update(dcaSchedules)
           .set({ nextExecutionAt: lockTime })
           .where(inArray(dcaSchedules.id, ids));
       }
-      const dueSchedules = schedules;
 
       logger.info(`Checking DCA schedules: found ${dueSchedules.length} due.`);
 
       for (const schedule of dueSchedules) {
-        // Fire-and-forget with proper error handling
-        this.executeScheduleWithRecovery(schedule).catch(error => {
+        this.executeScheduleWithRecovery(schedule).catch((error) => {
           logger.error(`Unrecoverable error in DCA ${schedule.id}`, error);
         });
       }
@@ -58,12 +58,12 @@ export class DCAScheduler {
     }
   }
 
-  /**
-   * Execute schedule with error recovery and rollback support
-   */
   private async executeScheduleWithRecovery(schedule: any): Promise<void> {
-    const idempotencyKey = `dca_${schedule.id}_${schedule.nextExecutionAt.getTime()}`;
-    
+    const execTimestamp = schedule.nextExecutionAt instanceof Date
+      ? schedule.nextExecutionAt.getTime()
+      : new Date(schedule.nextExecutionAt).getTime();
+    const idempotencyKey = `dca_${schedule.id}_${execTimestamp}`;
+
     await errorRecoveryManager.executeWithRecovery(
       `DCA Schedule ${schedule.id}`,
       async (context: RecoveryContext) => {
@@ -82,12 +82,17 @@ export class DCAScheduler {
         return;
       }
 
+      const amount = parseFloat(String(schedule.amountPerOrder));
+      if (!Number.isFinite(amount) || amount <= 0) {
+        throw new Error(`Invalid amountPerOrder for DCA schedule ${schedule.id}`);
+      }
+
       const quote = await createQuote(
         schedule.fromAsset,
         schedule.fromNetwork,
         schedule.toAsset,
         schedule.toNetwork,
-        parseFloat(schedule.amountPerOrder)
+        amount
       );
 
       if (quote.error) {
@@ -100,24 +105,28 @@ export class DCAScheduler {
         throw new Error('Failed to create order - no order ID returned');
       }
 
-      // Register rollback handler for order creation
       if (context) {
         errorRecoveryManager.registerRollback(context, {
           operation: 'cleanup_partial_order',
           execute: async () => {
-            // Implement order cleanup if needed
             logger.info(`[Rollback] Cleaning up partial order for schedule ${schedule.id}`);
-          }
+          },
         });
       }
 
       await db.transaction(async (tx) => {
-        const depositAddr = typeof order.depositAddress === 'string'
-          ? order.depositAddress
-          : order.depositAddress?.address;
-        const depositMemo = typeof order.depositAddress === 'object'
-          ? order.depositAddress?.memo
-          : null;
+        const depositAddr =
+          typeof order.depositAddress === 'string'
+            ? order.depositAddress
+            : order.depositAddress?.address;
+        const depositMemo =
+          typeof order.depositAddress === 'object'
+            ? order.depositAddress?.memo
+            : null;
+
+        if (!depositAddr) {
+          throw new Error('Missing deposit address in order response');
+        }
 
         await tx.insert(orders).values({
           telegramId: schedule.telegramId,
@@ -128,48 +137,49 @@ export class DCAScheduler {
           fromAmount: schedule.amountPerOrder,
           toAsset: schedule.toAsset,
           toNetwork: schedule.toNetwork,
-          settleAmount: quote.settleAmount.toString(),
-          depositAddress: depositAddr!,
+          settleAmount: String(quote.settleAmount ?? '0'),
+          depositAddress: depositAddr,
           depositMemo: depositMemo || null,
-          status: 'pending'
+          status: 'pending',
         });
 
-        // Register rollback for DB insert
         if (context) {
           errorRecoveryManager.registerRollback(context, {
             operation: 'cleanup_orders_table',
             execute: async () => {
               logger.info(`[Rollback] Removing order ${order.id} from database`);
-              // In production, would delete the order record
-            }
+            },
           });
         }
 
-        await tx.insert(watchedOrders).values({
-          telegramId: schedule.telegramId,
-          sideshiftOrderId: order.id,
-          lastStatus: 'pending',
-        }).onConflictDoNothing();
+        await tx
+          .insert(watchedOrders)
+          .values({
+            telegramId: schedule.telegramId,
+            sideshiftOrderId: order.id,
+            lastStatus: 'pending',
+          })
+          .onConflictDoNothing();
 
         const nextExecution = this.calculateNextExecution(schedule.intervalHours);
-        await tx.update(dcaSchedules)
+        await tx
+          .update(dcaSchedules)
           .set({
             ordersExecuted: sql`orders_executed + 1`,
-            nextExecutionAt: nextExecution
+            nextExecutionAt: nextExecution,
           })
           .where(eq(dcaSchedules.id, schedule.id));
       });
 
       logger.info(`Executed DCA Schedule #${schedule.id}, Order: ${order.id}`);
-
     } catch (error) {
-      // Implement smart error recovery based on error type
       const recovery = await DCARecoveryStrategy.handleDCAFailure(
         schedule.id,
         schedule.telegramId,
         error,
         async (scheduleId, nextExecution) => {
-          await db.update(dcaSchedules)
+          await db
+            .update(dcaSchedules)
             .set({ nextExecutionAt: nextExecution })
             .where(eq(dcaSchedules.id, Number(scheduleId)));
         }
@@ -182,18 +192,17 @@ export class DCAScheduler {
     }
   }
 
-
   private async releaseLock(scheduleId: number, intervalHours: number): Promise<void> {
     const nextExecution = this.calculateNextExecution(intervalHours);
 
-    await db.update(dcaSchedules)
+    await db
+      .update(dcaSchedules)
       .set({ nextExecutionAt: nextExecution })
       .where(eq(dcaSchedules.id, scheduleId));
   }
 
   private calculateNextExecution(intervalHours: number): Date {
-    const next = new Date();
-    next.setHours(next.getHours() + intervalHours);
-    return next;
+    const hours = Number.isFinite(Number(intervalHours)) && Number(intervalHours) > 0 ? Number(intervalHours) : 24;
+    return new Date(Date.now() + hours * 60 * 60 * 1000);
   }
 }

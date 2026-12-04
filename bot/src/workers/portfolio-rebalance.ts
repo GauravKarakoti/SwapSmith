@@ -3,16 +3,12 @@ import { checkAndRebalancePortfolios, executePortfolioRebalance } from '../servi
 import { analyzePortfolioDrift } from '../services/portfolio-analyzer';
 import logger from '../services/logger';
 
-const CHECK_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
+const CHECK_INTERVAL_MS = 5 * 60 * 1000;
 
 export class PortfolioRebalanceWorker {
   private intervalId: NodeJS.Timeout | null = null;
   private isRunning: boolean = false;
   private bot: Telegraf | null = null;
-
-  constructor() {
-    // Constructor - no initialization needed
-  }
 
   public async start(bot: Telegraf) {
     if (this.isRunning) return;
@@ -20,8 +16,6 @@ export class PortfolioRebalanceWorker {
     this.bot = bot;
 
     logger.info('🚀 Starting Portfolio Rebalance Worker...');
-
-    // Run immediately
     this.checkPortfolios();
 
     this.intervalId = setInterval(() => {
@@ -41,34 +35,27 @@ export class PortfolioRebalanceWorker {
   private async checkPortfolios() {
     try {
       logger.info('🔍 Checking portfolios for rebalancing...');
-
       const result = await checkAndRebalancePortfolios();
-
       logger.info(`✅ Portfolio check complete: ${result.checked} checked, ${result.rebalanced} rebalanced`);
 
       if (result.errors.length > 0) {
         logger.warn(`⚠️ Portfolio rebalance errors: ${result.errors.join(', ')}`);
       }
-
     } catch (error) {
       logger.error('❌ Error in Portfolio Rebalance Worker:', error);
     }
   }
 
-  /**
-   * Manually trigger rebalancing for a specific portfolio
-   */
   public async triggerRebalance(
     portfolioTargetId: number,
-    telegramId?: number
+    telegramId?: number,
+    settleAddress?: string
   ): Promise<{
     success: boolean;
     message: string;
   }> {
     try {
       logger.info(`🔄 Manual rebalance triggered for portfolio ${portfolioTargetId}`);
-
-      // First analyze the drift
       const analysis = await analyzePortfolioDrift(portfolioTargetId);
 
       if (!analysis) {
@@ -76,18 +63,16 @@ export class PortfolioRebalanceWorker {
       }
 
       if (!analysis.needsRebalance) {
-        return { 
-          success: true, 
-          message: `Portfolio is within threshold. Total drift: ${analysis.totalDrift.toFixed(2)}%` 
+        return {
+          success: true,
+          message: `Portfolio is within threshold. Total drift: ${analysis.totalDrift.toFixed(2)}%`,
         };
       }
 
-      // Execute the rebalance
-      const result = await executePortfolioRebalance(portfolioTargetId, 'manual');
+      const result = await executePortfolioRebalance(portfolioTargetId, 'manual', settleAddress);
 
-      // Send notification via Telegram if available
       if (this.bot && telegramId) {
-        const message = this.formatRebalanceMessage(result, analysis);
+        const message = this.formatRebalanceMessage(result);
         try {
           await this.bot.telegram.sendMessage(telegramId, message, { parse_mode: 'Markdown' });
         } catch (err) {
@@ -97,9 +82,9 @@ export class PortfolioRebalanceWorker {
 
       return {
         success: result.success,
-        message: result.success 
+        message: result.success
           ? `Rebalanced successfully! ${result.swapsExecuted.length} swaps executed.`
-          : `Rebalancing failed: ${result.error}`
+          : `Rebalancing failed: ${result.error || 'Unknown error'}`,
       };
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : 'Unknown error';
@@ -109,14 +94,12 @@ export class PortfolioRebalanceWorker {
   }
 
   private formatRebalanceMessage(
-    result: Awaited<ReturnType<typeof executePortfolioRebalance>>,
-    _analysis: Awaited<ReturnType<typeof analyzePortfolioDrift>>
+    result: Awaited<ReturnType<typeof executePortfolioRebalance>>
   ): string {
     let message = `📊 *Portfolio Rebalanced*\n\n`;
-    
     message += `Status: ${result.success ? '✅ Success' : '❌ Failed'}\n`;
     message += `Swaps Executed: ${result.swapsExecuted.length}\n\n`;
-    
+
     if (result.swapsExecuted.length > 0) {
       message += `*Swaps:*\n`;
       for (const swap of result.swapsExecuted) {

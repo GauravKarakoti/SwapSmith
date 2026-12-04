@@ -287,6 +287,25 @@ export const rewardsLogRelations = relations(rewardsLog, ({ one }) => ({
   }),
 }));
 
+export const priceAlerts = pgTable('price_alerts', {
+  id: serial('id').primaryKey(),
+  userId: text('user_id').notNull(),
+  telegramId: bigint('telegram_id', { mode: 'number' }),
+  name: text('name').notNull(),
+  coin: text('coin').notNull(),
+  network: text('network').notNull(),
+  targetPrice: text('target_price').notNull(),
+  condition: text('condition').notNull(), // 'gt' | 'lt'
+  isActive: boolean('is_active').notNull().default(true),
+  triggeredAt: timestamp('triggered_at'),
+  createdAt: timestamp('created_at').defaultNow(),
+}, (table) => [
+  index('idx_price_alerts_user_id').on(table.userId),
+  index('idx_price_alerts_is_active').on(table.isActive),
+]);
+
+export type PriceAlert = typeof priceAlerts.$inferSelect;
+
 const schema = {
   users,
   conversations,
@@ -300,11 +319,12 @@ const schema = {
   chatHistory,
   dcaSchedules,
   limitOrders,
+  priceAlerts,
   courseProgress,
   rewardsLog,
   courseProgressRelations,
   usersRelations,
-  rewardsLogRelations
+  rewardsLogRelations,
 };
 
 // --- END INLINED SCHEMA ---

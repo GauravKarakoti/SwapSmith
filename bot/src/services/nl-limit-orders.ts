@@ -1,12 +1,4 @@
-/**
- * Natural Language Parser for Limit Orders
- * Handles phrases like:
- * - "Buy ETH if price drops below $2000"
- * - "Sell when BTC hits $50k"
- * - "Convert to USDC when ETH goes above $3000"
- */
-
-import { ParsedCommand } from "./parseUserCommand";
+import { ParsedCommand } from './parseUserCommand';
 
 export interface LimitOrderNLConfig {
   asset: string;
@@ -23,14 +15,18 @@ const LIMIT_ORDER_PATTERNS = [
   /(?:sell|buy|convert)\s+(?:all|my)?\s+([A-Z]{2,10})?\s+(?:if|when)\s+([A-Z]{2,10})?\s+(?:is|price)?\s+(above|below|>|<)\s*\$?(\d+(?:\.\d+)?[km]?)/i,
 ];
 
-const SCALING_SUFFIXES = { k: 1000, m: 1_000_000 };
+const SCALING_SUFFIXES: Record<string, number> = { k: 1000, m: 1_000_000 };
+const RESERVED_WORDS = new Set(['PRICE', 'IF', 'WHEN', 'IS', 'ABOVE', 'BELOW', 'HITS', 'DROPS', 'RISES']);
 
 function parseScaledPrice(rawPrice: string): number {
-  const cleaned = rawPrice.toLowerCase().replace(/[^\d.km]/g, '');
-  const base = parseFloat(cleaned);
-  if (isNaN(base)) return NaN;
-  const suffix = cleaned.slice(-1) as keyof typeof SCALING_SUFFIXES;
-  return SCALING_SUFFIXES[suffix] ? base * SCALING_SUFFIXES[suffix] : base;
+  const cleaned = rawPrice.toLowerCase().replace(/[^0-9.km]/g, '');
+  if (!cleaned) return NaN;
+  const suffix = cleaned.slice(-1);
+  const hasSuffix = Object.prototype.hasOwnProperty.call(SCALING_SUFFIXES, suffix);
+  const numericPart = hasSuffix ? cleaned.slice(0, -1) : cleaned;
+  const base = parseFloat(numericPart);
+  if (!Number.isFinite(base) || base <= 0) return NaN;
+  return hasSuffix ? base * SCALING_SUFFIXES[suffix]! : base;
 }
 
 export function detectLimitOrder(input: string): Partial<ParsedCommand> | null {
@@ -44,24 +40,34 @@ export function detectLimitOrder(input: string): Partial<ParsedCommand> | null {
     const conditionWord = match[3] || match[5] || match[6];
     const priceStr = match[4] || match[7];
 
-    if (!priceStr) continue;
+    if (!priceStr || !conditionWord) continue;
 
-    config.targetPrice = parseScaledPrice(priceStr);
-    if (isNaN(config.targetPrice)) continue;
+    const parsedTarget = parseScaledPrice(priceStr);
+    if (!Number.isFinite(parsedTarget) || parsedTarget <= 0) continue;
+    config.targetPrice = parsedTarget;
 
-    if (/(above|>|rises?|hits?)/i.test(conditionWord!)) config.conditionOperator = 'gt';
-    else if (/(below|<|drops?)/i.test(conditionWord!)) config.conditionOperator = 'lt';
-    else continue;
+    if (/(above|>|rises?|hits?)/i.test(conditionWord)) {
+      config.conditionOperator = 'gt';
+    } else if (/(below|<|drops?)/i.test(conditionWord)) {
+      config.conditionOperator = 'lt';
+    } else {
+      continue;
+    }
 
-    if (asset && !['PRICE', 'IF', 'WHEN'].includes(asset)) {
+    if (asset && !RESERVED_WORDS.has(asset)) {
       config.fromAsset = asset;
-      if (/\b(sell|buy|convert|swap)\b/i.test(input) && action) {
-        const assetAfterAction = input.match(new RegExp(`\\b${action}\\s+([A-Z]{2,10})`, 'i'));
-        if (assetAfterAction) config.toAsset = assetAfterAction[1]?.toUpperCase();
+      if (action && /^(buy|sell|convert|swap)$/i.test(action)) {
+        const assetAfterAction = input.match(new RegExp(`\\b${action}\\s+([A-Z]{2,10})\\b`, 'i'));
+        const candidateTo = assetAfterAction?.[1]?.toUpperCase();
+        if (candidateTo && !RESERVED_WORDS.has(candidateTo) && candidateTo !== asset) {
+          config.toAsset = candidateTo;
+        }
       }
     }
 
-    if (config.fromAsset && config.conditionOperator && config.targetPrice) return config;
+    if (config.fromAsset && config.conditionOperator && config.targetPrice) {
+      return config;
+    }
   }
   return null;
 }

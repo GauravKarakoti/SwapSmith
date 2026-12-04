@@ -4,10 +4,8 @@ import { SideShiftQuoteSchema, SideShiftCheckoutResponseSchema } from '../../sha
 import { validateDepositAddressForNetwork } from './addressValidation';
 import { z } from 'zod';
 
-// Same-origin client for Next.js API routes
 const proxyClient = axios.create();
 
-// Direct SideShift public read client (only for public endpoints like /coins)
 const publicShiftClient = axios.create({
   baseURL: SIDESHIFT_CONFIG.BASE_URL,
 });
@@ -101,6 +99,22 @@ function validateResponse<T>(schema: z.ZodSchema<T>, data: unknown, context: str
   return result.data;
 }
 
+function extractApiErrorMessage(error: unknown, fallback: string): string {
+  if (axios.isAxiosError(error)) {
+    const data = error.response?.data as { error?: string | { message?: string }; message?: string } | undefined;
+    if (typeof data?.error === 'string' && data.error.trim()) {
+      return data.error;
+    }
+    if (data?.error && typeof data.error === 'object' && typeof data.error.message === 'string') {
+      return data.error.message;
+    }
+    if (typeof data?.message === 'string' && data.message.trim()) {
+      return data.message;
+    }
+  }
+  return fallback;
+}
+
 // ============================================
 // API Functions
 // ============================================
@@ -113,6 +127,10 @@ export async function createQuote(
   amount: number,
   _userIP?: string
 ): Promise<SideShiftQuote> {
+  if (!Number.isFinite(amount) || amount <= 0) {
+    throw new Error('Quote amount must be a positive number');
+  }
+
   try {
     const response = await proxyClient.post('/api/sideshift/quote', {
       depositCoin: fromAsset,
@@ -122,9 +140,9 @@ export async function createQuote(
       depositAmount: amount,
     });
 
-    const quote: SideShiftQuote = { ...response.data, id: response.data.id };
+    const data = response.data || {};
+    const quote: SideShiftQuote = { ...data, id: data.id };
 
-    // Validate depositAddress whenever provided on the response
     if (quote.depositAddress) {
       const addressCheck = validateDepositAddressForNetwork(quote.depositNetwork, quote.depositAddress);
       if (!addressCheck.passed) {
@@ -141,12 +159,7 @@ export async function createQuote(
     return quote;
   } catch (error: unknown) {
     if (axios.isAxiosError(error)) {
-      const err = error as { response?: { data?: { error?: string | { message?: string } } } };
-      const msg =
-        typeof err.response?.data?.error === 'string'
-          ? err.response.data.error
-          : err.response?.data?.error?.message;
-      throw new Error(msg || 'Failed to create quote');
+      throw new Error(extractApiErrorMessage(error, 'Failed to create quote'));
     }
     throw error;
   }
@@ -159,6 +172,10 @@ export async function createCheckout(
   settleAddress: string,
   _userIP?: string
 ): Promise<SideShiftCheckoutResponse> {
+  if (!Number.isFinite(settleAmount) || settleAmount <= 0) {
+    throw new Error('Checkout amount must be a positive number');
+  }
+
   try {
     const response = await proxyClient.post('/api/sideshift/checkout', {
       settleCoin,
@@ -177,12 +194,7 @@ export async function createCheckout(
     };
   } catch (error: unknown) {
     if (axios.isAxiosError(error)) {
-      const err = error as { response?: { data?: { error?: string | { message?: string } } } };
-      const msg =
-        typeof err.response?.data?.error === 'string'
-          ? err.response.data.error
-          : err.response?.data?.error?.message;
-      throw new Error(msg || 'Failed to create checkout');
+      throw new Error(extractApiErrorMessage(error, 'Failed to create checkout'));
     }
     throw error;
   }
@@ -198,46 +210,47 @@ export async function getCoins(): Promise<Coin[]> {
   }
 
   try {
-    const response = await publicShiftClient.get(getApiUrl('coins'));
+    const response = await publicShiftClient.get(getApiUrl('coins'), { timeout: 10000 });
     const validated = validateResponse(CoinSchema.array(), response.data, 'getCoins');
     coinsCache = validated;
     coinsCacheTimestamp = Date.now();
     return validated;
   } catch (error: unknown) {
     if (axios.isAxiosError(error)) {
-      const err = error as { response?: { data?: { error?: { message?: string } } } };
-      throw new Error(err.response?.data?.error?.message || 'Failed to fetch coins');
+      throw new Error(extractApiErrorMessage(error, 'Failed to fetch coins'));
     }
     throw error;
   }
 }
 
 export async function getCoinPrices(): Promise<CoinPrice[]> {
-  try {
-    const coinGeckoMap: Record<string, { id: string; name: string; network: string }> = {
-      btc: { id: 'bitcoin', name: 'Bitcoin', network: 'bitcoin' },
-      eth: { id: 'ethereum', name: 'Ethereum', network: 'ethereum' },
-      usdt: { id: 'tether', name: 'Tether', network: 'ethereum' },
-      bnb: { id: 'binancecoin', name: 'BNB', network: 'bsc' },
-      usdc: { id: 'usd-coin', name: 'USD Coin', network: 'ethereum' },
-      xrp: { id: 'ripple', name: 'XRP', network: 'ripple' },
-      ada: { id: 'cardano', name: 'Cardano', network: 'cardano' },
-      doge: { id: 'dogecoin', name: 'Dogecoin', network: 'dogecoin' },
-      sol: { id: 'solana', name: 'Solana', network: 'solana' },
-      trx: { id: 'tron', name: 'TRON', network: 'tron' },
-      ltc: { id: 'litecoin', name: 'Litecoin', network: 'litecoin' },
-      matic: { id: 'matic-network', name: 'Polygon', network: 'polygon' },
-      dot: { id: 'polkadot', name: 'Polkadot', network: 'polkadot' },
-      dai: { id: 'dai', name: 'Dai', network: 'ethereum' },
-      avax: { id: 'avalanche-2', name: 'Avalanche', network: 'avalanche' },
-      link: { id: 'chainlink', name: 'Chainlink', network: 'ethereum' },
-      bch: { id: 'bitcoin-cash', name: 'Bitcoin Cash', network: 'bitcoincash' },
-      uni: { id: 'uniswap', name: 'Uniswap', network: 'ethereum' },
-      xlm: { id: 'stellar', name: 'Stellar', network: 'stellar' },
-      atom: { id: 'cosmos', name: 'Cosmos', network: 'cosmos' },
-    };
+  const coinGeckoMap: Record<string, { id: string; name: string; network: string }> = {
+    btc: { id: 'bitcoin', name: 'Bitcoin', network: 'bitcoin' },
+    eth: { id: 'ethereum', name: 'Ethereum', network: 'ethereum' },
+    usdt: { id: 'tether', name: 'Tether', network: 'ethereum' },
+    bnb: { id: 'binancecoin', name: 'BNB', network: 'bsc' },
+    usdc: { id: 'usd-coin', name: 'USD Coin', network: 'ethereum' },
+    xrp: { id: 'ripple', name: 'XRP', network: 'ripple' },
+    ada: { id: 'cardano', name: 'Cardano', network: 'cardano' },
+    doge: { id: 'dogecoin', name: 'Dogecoin', network: 'dogecoin' },
+    sol: { id: 'solana', name: 'Solana', network: 'solana' },
+    trx: { id: 'tron', name: 'TRON', network: 'tron' },
+    ltc: { id: 'litecoin', name: 'Litecoin', network: 'litecoin' },
+    matic: { id: 'matic-network', name: 'Polygon', network: 'polygon' },
+    dot: { id: 'polkadot', name: 'Polkadot', network: 'polkadot' },
+    dai: { id: 'dai', name: 'Dai', network: 'ethereum' },
+    avax: { id: 'avalanche-2', name: 'Avalanche', network: 'avalanche' },
+    link: { id: 'chainlink', name: 'Chainlink', network: 'ethereum' },
+    bch: { id: 'bitcoin-cash', name: 'Bitcoin Cash', network: 'bitcoincash' },
+    uni: { id: 'uniswap', name: 'Uniswap', network: 'ethereum' },
+    xlm: { id: 'stellar', name: 'Stellar', network: 'stellar' },
+    atom: { id: 'cosmos', name: 'Cosmos', network: 'cosmos' },
+  };
 
-    const coinIds = Object.values(coinGeckoMap).map((c) => c.id).join(',');
+  try {
+    const coinIds = Object.values(coinGeckoMap)
+      .map((c) => c.id)
+      .join(',');
 
     const response = await axios.get('https://api.coingecko.com/api/v3/simple/price', {
       params: {
@@ -248,12 +261,12 @@ export async function getCoinPrices(): Promise<CoinPrice[]> {
       timeout: 10000,
     });
 
-    const priceData = response.data as Record<string, { usd?: number }>;
+    const priceData = (response.data || {}) as Record<string, { usd?: number }>;
     const results: CoinPrice[] = [];
 
     for (const [symbol, coinInfo] of Object.entries(coinGeckoMap)) {
       const price = priceData[coinInfo.id];
-      if (price && typeof price.usd === 'number') {
+      if (price && typeof price.usd === 'number' && Number.isFinite(price.usd)) {
         results.push({
           coin: symbol,
           name: coinInfo.name,
@@ -274,10 +287,12 @@ export async function getCoinPrices(): Promise<CoinPrice[]> {
       console.error('CoinGecko API error:', error.message);
     }
 
-    // Fallback via same-origin /api/sideshift/quote proxy
     try {
       const coins = await getCoins();
-      const popularCoins = ['btc', 'eth', 'usdt', 'bnb', 'usdc', 'xrp', 'ada', 'doge', 'sol', 'trx', 'ltc', 'matic', 'dot', 'dai', 'avax'];
+      const popularCoins = [
+        'btc', 'eth', 'usdt', 'bnb', 'usdc', 'xrp', 'ada',
+        'doge', 'sol', 'trx', 'ltc', 'matic', 'dot', 'dai', 'avax',
+      ];
 
       const filteredCoins = coins
         .filter((c) => popularCoins.includes(c.coin.toLowerCase()))
@@ -306,10 +321,14 @@ export async function getCoinPrices(): Promise<CoinPrice[]> {
             depositAmount: '1',
           });
 
-          const validatedQuote = validateResponse(SideShiftQuoteSchema, quoteResponse.data, 'getCoinPrices-fallback');
+          const validatedQuote = validateResponse(
+            SideShiftQuoteSchema,
+            quoteResponse.data,
+            'getCoinPrices-fallback'
+          );
           const settleAmount = parseFloat(validatedQuote.settleAmount || validatedQuote.rate);
 
-          if (settleAmount > 0) {
+          if (Number.isFinite(settleAmount) && settleAmount > 0) {
             return {
               coin: coin.coin,
               name: coin.name,
@@ -344,7 +363,7 @@ export async function getCoinPrice(coin: string, network: string): Promise<strin
 
     const validatedQuote = validateResponse(SideShiftQuoteSchema, quoteResponse.data, 'getCoinPrice');
     const rate = parseFloat(validatedQuote.rate);
-    return rate > 0 ? (1 / rate).toFixed(6) : null;
+    return Number.isFinite(rate) && rate > 0 ? (1 / rate).toFixed(6) : null;
   } catch {
     return null;
   }

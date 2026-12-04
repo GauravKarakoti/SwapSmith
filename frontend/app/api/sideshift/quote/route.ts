@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import axios from 'axios';
-import { SIDESHIFT_CONFIG, getApiUrl } from '../../../../../shared/config/sideshift';
+import { getApiUrl } from '../../../../../shared/config/sideshift';
 import { rateLimitMiddleware, RATE_LIMITS } from '@/lib/rate-limiter';
 
 const API_KEY = process.env.SIDESHIFT_API_KEY;
@@ -44,7 +44,7 @@ export async function POST(req: NextRequest) {
 
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
-      'Accept': 'application/json',
+      Accept: 'application/json',
       'x-user-ip': getClientIp(req),
     };
     if (API_KEY) {

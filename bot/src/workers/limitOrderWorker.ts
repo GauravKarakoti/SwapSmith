@@ -2,13 +2,13 @@ import { Telegraf } from 'telegraf';
 import axios from 'axios';
 import { eq, and, or, isNull, lte } from 'drizzle-orm';
 import { db, limitOrders, LimitOrder, updateLimitOrderStatus, addWatchedOrder, type User } from '../services/database';
-import { getCoins } from '../services/sideshift-client'; // Kept solely for the base symbol-to-id mapping
+import { getCoins } from '../services/sideshift-client';
 import logger, { handleError } from '../services/logger';
 import { batchLoadUsersByTelegramIds } from '../utils/dataLoader';
 import { bridgeAggregator, createBridgeOrder } from '../../../shared/services/bridge-aggregator';
 import { routeOptimizer } from '../../../shared/services/route-optimizer';
 
-const CHECK_INTERVAL_MS = 60 * 1000; // 60 seconds
+const CHECK_INTERVAL_MS = 60 * 1000;
 
 export class LimitOrderWorker {
   private intervalId: NodeJS.Timeout | null = null;
@@ -17,7 +17,6 @@ export class LimitOrderWorker {
   private bot: Telegraf | null = null;
 
   constructor() {
-    // Initialize common mappings
     this.symbolToIdMap.set('BTC', 'bitcoin');
     this.symbolToIdMap.set('ETH', 'ethereum');
     this.symbolToIdMap.set('SOL', 'solana');
@@ -35,11 +34,7 @@ export class LimitOrderWorker {
     this.bot = bot;
 
     logger.info('🚀 Starting Limit Order Worker...');
-
-    // Initial coin map build
     await this.buildCoinMap();
-
-    // Run immediately
     this.checkOrders();
 
     this.intervalId = setInterval(() => {
@@ -60,10 +55,12 @@ export class LimitOrderWorker {
     try {
       const coins = await getCoins();
       for (const coin of coins) {
-        if (!this.symbolToIdMap.has(coin.coin)) {
-          // Fallback: use name lowercased, replace spaces with dashes
-          const id = coin.name.toLowerCase().replace(/\s+/g, '-');
-          this.symbolToIdMap.set(coin.coin, id);
+        const symbol = coin.coin.toUpperCase();
+        if (!this.symbolToIdMap.has(symbol)) {
+          const id = coin.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+          if (id) {
+            this.symbolToIdMap.set(symbol, id);
+          }
         }
       }
       logger.info(`✅ Built coin map with ${this.symbolToIdMap.size} entries.`);
@@ -74,8 +71,9 @@ export class LimitOrderWorker {
 
   private async checkOrders() {
     try {
-      // 1. Fetch pending orders using status or isActive, and check retry constraints
-      const pendingOrders = await db.select().from(limitOrders)
+      const pendingOrders = await db
+        .select()
+        .from(limitOrders)
         .where(
           and(
             eq(limitOrders.isActive, 1),
@@ -88,26 +86,21 @@ export class LimitOrderWorker {
 
       logger.info(`🔍 Checking ${pendingOrders.length} pending limit orders...`);
 
-      // OPTIMIZATION: Batch load all users upfront to prevent N+1 queries
-      const telegramIds = pendingOrders.map(o => Number(o.telegramId));
+      const telegramIds = Array.from(new Set(pendingOrders.map((o) => Number(o.telegramId))));
       const usersByTelegramId = await batchLoadUsersByTelegramIds(telegramIds);
 
-      // 2. Identify unique assets to fetch prices for
       const assetsToFetch = new Set<string>();
       for (const order of pendingOrders) {
-        if (order.conditionAsset) {
-          assetsToFetch.add(order.conditionAsset);
-        } else if (order.fromAsset) {
-          assetsToFetch.add(order.fromAsset);
+        const asset = (order.conditionAsset || order.fromAsset || '').toUpperCase();
+        if (asset) {
+          assetsToFetch.add(asset);
         }
       }
 
-      // 3. Fetch prices from CoinGecko
       const prices = await this.fetchPrices(Array.from(assetsToFetch));
 
-      // 4. Check conditions and execute
       for (const order of pendingOrders) {
-        const asset = order.conditionAsset || order.fromAsset;
+        const asset = (order.conditionAsset || order.fromAsset || '').toUpperCase();
         const currentPrice = prices.get(asset);
 
         if (currentPrice === undefined) {
@@ -120,7 +113,6 @@ export class LimitOrderWorker {
           await this.executeOrder(order, currentPrice, user);
         }
       }
-
     } catch (error) {
       logger.error('❌ Error in Limit Order Worker loop:', error);
     }
@@ -129,15 +121,16 @@ export class LimitOrderWorker {
   private async fetchPrices(assets: string[]): Promise<Map<string, number>> {
     const priceMap = new Map<string, number>();
     const idsToFetch: string[] = [];
-    const idToAssetMap = new Map<string, string>(); // ID -> Asset Symbol
+    const idToAssetMap = new Map<string, string>();
 
     for (const asset of assets) {
-      const id = this.symbolToIdMap.get(asset);
+      const symbol = asset.toUpperCase();
+      const id = this.symbolToIdMap.get(symbol);
       if (id) {
         idsToFetch.push(id);
-        idToAssetMap.set(id, asset);
+        idToAssetMap.set(id, symbol);
       } else {
-        logger.warn(`⚠️ No CoinGecko ID mapping for ${asset}`);
+        logger.warn(`⚠️ No CoinGecko ID mapping for ${symbol}`);
       }
     }
 
@@ -147,19 +140,18 @@ export class LimitOrderWorker {
       const response = await axios.get('https://api.coingecko.com/api/v3/simple/price', {
         params: {
           ids: idsToFetch.join(','),
-          vs_currencies: 'usd'
-        }
+          vs_currencies: 'usd',
+        },
+        timeout: 10000,
       });
 
-      const data = response.data;
-
-      for (const [id, priceData] of Object.entries(data) as [string, { usd: number }][]) {
+      const data = response.data || {};
+      for (const [id, priceData] of Object.entries(data) as [string, { usd?: number }][]) {
         const asset = idToAssetMap.get(id);
-        if (asset && priceData.usd) {
+        if (asset && typeof priceData?.usd === 'number' && Number.isFinite(priceData.usd)) {
           priceMap.set(asset, priceData.usd);
         }
       }
-
     } catch (error) {
       if (axios.isAxiosError(error) && error.response?.status === 429) {
         logger.warn('⏳ CoinGecko rate limit hit, skipping this check cycle.');
@@ -173,28 +165,34 @@ export class LimitOrderWorker {
 
   private isConditionMet(order: LimitOrder, currentPrice: number): boolean {
     const { conditionOperator, conditionValue, targetPrice } = order;
-    const target = conditionValue !== null ? conditionValue : parseFloat(targetPrice || '0');
+    const rawTarget = conditionValue !== null && conditionValue !== undefined
+      ? Number(conditionValue)
+      : parseFloat(targetPrice || '');
+
+    if (!Number.isFinite(rawTarget) || rawTarget <= 0) {
+      return false;
+    }
 
     if (conditionOperator === 'gt') {
-      return currentPrice > target;
-    } else if (conditionOperator === 'lt') {
-      return currentPrice < target;
+      return currentPrice > rawTarget;
+    }
+    if (conditionOperator === 'lt') {
+      return currentPrice < rawTarget;
     }
 
     return false;
   }
 
   private async executeOrder(order: LimitOrder, triggerPrice: number, user?: User) {
-    const asset = order.conditionAsset || order.fromAsset;
-    const target = order.conditionValue || order.targetPrice;
+    const asset = (order.conditionAsset || order.fromAsset || '').toUpperCase();
+    const target = order.conditionValue ?? order.targetPrice;
 
     logger.info(`⚡ Condition met for Order #${order.id}: ${asset} is ${triggerPrice} (Target: ${order.conditionOperator} ${target})`);
 
     try {
-      // Execute atomically using a database transaction
       await db.transaction(async (tx) => {
-        // 1. Database Lock: Mark as executing inside the transaction
-        const result = await tx.update(limitOrders)
+        const result = await tx
+          .update(limitOrders)
           .set({ status: 'executing' })
           .where(and(eq(limitOrders.id, order.id), eq(limitOrders.status, 'pending')))
           .returning();
@@ -204,20 +202,14 @@ export class LimitOrderWorker {
           return;
         }
 
-        // 2. Determine Settle Address
-        let settleAddress = order.settleAddress;
+        const settleAddress = order.settleAddress || user?.walletAddress;
         if (!settleAddress) {
-          if (user?.walletAddress) {
-            settleAddress = user.walletAddress;
-          } else {
-            throw new Error('No settle address provided and no wallet linked to user.');
-          }
+          throw new Error('No settle address provided and no wallet linked to user.');
         }
 
-        const amountStr = order.fromAmount;
+        const amountStr = String(order.fromAmount);
         logger.info(`Optimizing route for ${amountStr} ${order.fromAsset} -> ${order.toAsset}`);
 
-        // 3. Multi-Bridge Route Optimization
         const quoteRequest = {
           fromChain: order.fromNetwork,
           toChain: order.toNetwork,
@@ -225,7 +217,7 @@ export class LimitOrderWorker {
           toToken: order.toAsset,
           amount: amountStr,
           fromAddress: settleAddress,
-          toAddress: settleAddress
+          toAddress: settleAddress,
         };
 
         const aggregatedQuotes = await bridgeAggregator.getQuotes(quoteRequest);
@@ -238,7 +230,6 @@ export class LimitOrderWorker {
         const bestQuote = recommendedRoute.quote;
         logger.info(`Best route found via ${bestQuote.bridge} (Score: ${recommendedRoute.score.toFixed(2)})`);
 
-        // 4. Create Order on the optimal bridge
         const bridgeOrder = await createBridgeOrder(bestQuote.bridge, {
           quote: bestQuote,
           receiveAddress: settleAddress,
@@ -249,27 +240,23 @@ export class LimitOrderWorker {
           throw new Error(`Failed to create order on ${bestQuote.bridge}`);
         }
 
-        // 5. Update DB Status & Attach Watcher
-        // Drizzle Schema expects 'sideShiftOrderId' (capital S)
-        await tx.update(limitOrders)
+        await tx
+          .update(limitOrders)
           .set({ status: 'executed', sideShiftOrderId: bridgeOrder.orderId })
           .where(eq(limitOrders.id, order.id));
-        
+
         await addWatchedOrder(Number(order.telegramId), bridgeOrder.orderId, 'pending');
         logger.info(`✅ Order #${order.id} executed via ${bestQuote.bridge} (Order ID: ${bridgeOrder.orderId})`);
 
-        // 6. Notify User
         if (this.bot) {
-          // Deposit address is cleanly typed as a string in the new bridge configuration
-          const depositAddress = bridgeOrder.depositAddress;
-
-          const message = `🚀 *Limit Order Triggered!* \n\n` +
+          const message =
+            `🚀 *Limit Order Triggered!*\n\n` +
             `Condition: ${asset} reached ${triggerPrice}\n` +
             `Route: ${bestQuote.bridge.toUpperCase()} (Optimal Value)\n` +
             `Swap: ${amountStr} ${order.fromAsset} -> ~${bestQuote.toAmount} ${order.toAsset}\n\n` +
             `*Action Required:*\n` +
             `Send ${amountStr} ${order.fromAsset} to:\n` +
-            `\`${depositAddress}\`\n\n` +
+            `\`${bridgeOrder.depositAddress}\`\n\n` +
             `Order ID: \`${bridgeOrder.orderId}\``;
 
           try {
@@ -287,23 +274,18 @@ export class LimitOrderWorker {
 
       if (currentRetries < MAX_RETRIES) {
         const nextRetryCount = currentRetries + 1;
-        // Exponential backoff: 2^currentRetries * 1 minute -> 1, 2, 4, 8, 16...
         const backoffMs = Math.pow(2, currentRetries) * 60 * 1000;
         const nextRetryAfter = new Date(Date.now() + backoffMs);
 
-        await db.update(limitOrders)
+        await db
+          .update(limitOrders)
           .set({
             retryCount: nextRetryCount,
             retryAfter: nextRetryAfter,
             error: error instanceof Error ? error.message : 'Unknown error',
-            status: 'pending' 
+            status: 'pending',
           })
-          .where(
-            and(
-              eq(limitOrders.id, order.id),
-              eq(limitOrders.isActive, 1)
-            )
-          );
+          .where(and(eq(limitOrders.id, order.id), eq(limitOrders.isActive, 1)));
 
         logger.info(`⏳ Scheduled retry ${nextRetryCount}/${MAX_RETRIES} for order #${order.id} at ${nextRetryAfter.toISOString()}`);
       } else {
@@ -312,14 +294,23 @@ export class LimitOrderWorker {
 
         if (this.bot) {
           try {
-            await this.bot.telegram.sendMessage(Number(order.telegramId), `⚠️ Limit Order #${order.id} permanently failed after ${MAX_RETRIES} retries due to suboptimal network/route conditions: ${error instanceof Error ? error.message : 'Unknown error'}`);
+            await this.bot.telegram.sendMessage(
+              Number(order.telegramId),
+              `⚠️ Limit Order #${order.id} permanently failed after ${MAX_RETRIES} retries due to suboptimal network/route conditions: ${error instanceof Error ? error.message : 'Unknown error'}`
+            );
           } catch (e) {
-            await handleError('LimitOrderNotificationError', {
-              error: e instanceof Error ? e.message : 'Unknown error',
-              orderId: order.id,
-              telegramId: order.telegramId,
-              message: `Failed to send failure notification for order #${order.id}`
-            }, undefined, true, 'high');
+            await handleError(
+              'LimitOrderNotificationError',
+              {
+                error: e instanceof Error ? e.message : 'Unknown error',
+                orderId: order.id,
+                telegramId: order.telegramId,
+                message: `Failed to send failure notification for order #${order.id}`,
+              },
+              undefined,
+              true,
+              'high'
+            );
           }
         }
       }

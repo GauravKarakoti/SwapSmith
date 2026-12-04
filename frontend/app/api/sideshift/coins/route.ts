@@ -1,24 +1,23 @@
 import { NextResponse } from 'next/server';
 import axios from 'axios';
-import { SIDESHIFT_CONFIG } from '../../../../../shared/config/sideshift';
+import { getApiUrl } from '../../../../../shared/config/sideshift';
 
-export const dynamic = 'force-dynamic'; // Disable caching if needed, though coins change rarely
+export const dynamic = 'force-dynamic';
 
-/**
- * GET /api/sideshift/coins
- * Server-side proxy for fetching available coins from SideShift
- * Used to avoid exposing client directly to SideShift API
- */
 export async function GET() {
   try {
-    const response = await axios.get(`${SIDESHIFT_CONFIG.BASE_URL}/coins`);
+    const response = await axios.get(getApiUrl('coins'), {
+      timeout: Number(process.env.SIDESHIFT_API_TIMEOUT_MS) || 10000,
+    });
     return NextResponse.json(response.data);
   } catch (error: unknown) {
+    if (axios.isAxiosError(error)) {
+      const status = error.response?.status || 502;
+      console.error('SideShift Coins API Error:', error.response?.data || error.message);
+      return NextResponse.json({ error: 'Failed to fetch coins from SideShift' }, { status });
+    }
     const errorMessage = error instanceof Error ? error.message : String(error);
     console.error('SideShift Coins API Error:', errorMessage);
-    return NextResponse.json(
-      { error: 'Failed to fetch coins from SideShift' },
-      { status: 500 }
-    );
+    return NextResponse.json({ error: 'Failed to fetch coins from SideShift' }, { status: 500 });
   }
 }

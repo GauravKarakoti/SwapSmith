@@ -44,7 +44,7 @@ export async function POST(req: NextRequest) {
 
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
-      'Accept': 'application/json',
+      Accept: 'application/json',
       'x-user-ip': getClientIp(req),
     };
     if (API_KEY) {

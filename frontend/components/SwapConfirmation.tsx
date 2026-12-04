@@ -159,8 +159,13 @@ export default function SwapConfirmation({ quote, confidence: _confidence, onAmo
         gas: { passed: false, message: 'Estimating gas...' },
       }
 
-      const balance = await publicClient.getBalance({ address })
-      const requiredAmount = parseEther(quote.depositAmount || '0')
+      const balance = await publicClient.getBalance({ address });
+      let requiredAmount = BigInt(0);
+      try {
+        requiredAmount = parseEther((quote.depositAmount || '0').trim() || '0');
+      } catch {
+        requiredAmount = BigInt(0);
+      }
 
       checks.balance =
         balance >= requiredAmount
@@ -303,11 +308,19 @@ export default function SwapConfirmation({ quote, confidence: _confidence, onAmo
           chainId: depositChainId,
         }
       } else {
+        let nativeValue: bigint;
+        try {
+          nativeValue = parseUnits((quote.depositAmount || '').trim(), 18);
+        } catch {
+          alert('Invalid deposit amount for native transfer.');
+          return;
+        }
+
         transactionDetails = {
           to: depositAddress as `0x${string}`,
-          value: parseUnits(quote.depositAmount, 18),
+          value: nativeValue,
           chainId: depositChainId,
-        }
+        };
       }
 
       if (transactionDetails.to.toLowerCase() === address.toLowerCase()) {

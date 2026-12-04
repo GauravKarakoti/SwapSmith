@@ -1,11 +1,3 @@
-/**
- * Bridge Client for Bot
- * Multi-bridge support for cross-chain swaps in the Telegram bot
- * 
- * Note: This client uses SideShift API directly as the primary bridge
- * and can be extended to support additional bridges via the frontend API
- */
-
 import axios from 'axios';
 import dotenv from 'dotenv';
 import { SIDESHIFT_CONFIG, getApiUrl } from '../../../shared/config/sideshift';
@@ -15,11 +7,8 @@ dotenv.config();
 const AFFILIATE_ID = process.env['AFFILIATE_ID'];
 const API_KEY = process.env['SIDESHIFT_API_KEY'];
 const DEFAULT_USER_IP = process.env['SIDESHIFT_CLIENT_IP'] || '127.0.0.1';
-
-// Bridge API URL for aggregated quotes (optional)
 const BRIDGE_API_URL = process.env['BRIDGE_API_URL'] || '';
 
-// Local bridge configuration
 interface BridgeConfig {
   name: string;
   displayName: string;
@@ -71,7 +60,6 @@ const BRIDGE_CONFIGS: Record<string, BridgeConfig> = {
   },
 };
 
-// Bridge preferences type
 interface BridgePreferences {
   preferredBridges: string[];
   avoidBridges: string[];
@@ -90,7 +78,6 @@ const DEFAULT_BRIDGE_PREFERENCES: BridgePreferences = {
 
 type BridgePriority = 'cost' | 'speed' | 'reliability' | 'balanced';
 
-// Types
 export interface BridgeQuoteRequest {
   fromChain: string;
   toChain: string;
@@ -131,14 +118,10 @@ export interface AggregatedQuotes {
   errors: Record<string, string>;
 }
 
-/**
- * Get aggregated quotes from multiple bridges
- */
 export async function getAggregatedQuotes(
   request: BridgeQuoteRequest,
   preferences?: Partial<BridgePreferences>
 ): Promise<AggregatedQuotes> {
-  // Try to use bridge API if available
   if (BRIDGE_API_URL) {
     try {
       const response = await axios.post<{
@@ -163,7 +146,7 @@ export async function getAggregatedQuotes(
         }
       );
 
-      if (response.data.success) {
+      if (response.data.success && response.data.data) {
         return response.data.data;
       }
     } catch (error) {
@@ -171,19 +154,15 @@ export async function getAggregatedQuotes(
     }
   }
 
-  // Fallback to SideShift
   return getSideShiftQuotes(request);
 }
 
-/**
- * Get quotes from SideShift (fallback)
- */
 async function getSideShiftQuotes(request: BridgeQuoteRequest): Promise<AggregatedQuotes> {
   try {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
     };
-    
+
     if (API_KEY) {
       headers['x-sideshift-secret'] = API_KEY;
     }
@@ -191,20 +170,20 @@ async function getSideShiftQuotes(request: BridgeQuoteRequest): Promise<Aggregat
       headers['x-user-ip'] = DEFAULT_USER_IP;
     }
 
-    const response = await axios.post(
-      getApiUrl('quotes'),
-      {
-        depositCoin: request.fromToken,
-        depositNetwork: request.fromChain,
-        settleCoin: request.toToken,
-        settleNetwork: request.toChain,
-        depositAmount: request.amount,
-        affiliateId: AFFILIATE_ID,
-      },
-      { headers }
-    );
+    const payload: Record<string, string> = {
+      depositCoin: request.fromToken,
+      depositNetwork: request.fromChain,
+      settleCoin: request.toToken,
+      settleNetwork: request.toChain,
+      depositAmount: request.amount,
+    };
+    if (AFFILIATE_ID) {
+      payload.affiliateId = AFFILIATE_ID;
+    }
 
-    const data = response.data;
+    const response = await axios.post(getApiUrl('quotes'), payload, { headers });
+
+    const data = response.data || {};
     const quote: BridgeQuote = {
       bridge: 'sideshift',
       displayName: SIDESHIFT_CONFIG.DISPLAY_NAME,
@@ -213,8 +192,8 @@ async function getSideShiftQuotes(request: BridgeQuoteRequest): Promise<Aggregat
       fromToken: request.fromToken,
       toToken: request.toToken,
       fromAmount: request.amount,
-      toAmount: data.settleAmount || data.rate || '0',
-      rate: data.rate || '0',
+      toAmount: String(data.settleAmount || data.rate || '0'),
+      rate: String(data.rate || '0'),
       gasFee: '0',
       bridgeFee: '0',
       totalFee: '0',
@@ -239,20 +218,15 @@ async function getSideShiftQuotes(request: BridgeQuoteRequest): Promise<Aggregat
   }
 }
 
-/**
- * Get a single bridge quote
- */
 export async function getSingleBridgeQuote(
   bridge: string,
   request: BridgeQuoteRequest
 ): Promise<BridgeQuote> {
-  // If SideShift requested, get from API
   if (bridge === 'sideshift') {
     const result = await getSideShiftQuotes(request);
     return result.quotes[0] as BridgeQuote;
   }
 
-  // Try bridge API for other bridges
   if (BRIDGE_API_URL) {
     try {
       const response = await axios.post<{
@@ -273,7 +247,7 @@ export async function getSingleBridgeQuote(
         }
       );
 
-      if (response.data.success && response.data.data.quotes[0]) {
+      if (response.data.success && response.data.data?.quotes?.[0]) {
         return response.data.data.quotes[0];
       }
       throw new Error(response.data.error || `Failed to get ${bridge} quote`);
@@ -285,27 +259,21 @@ export async function getSingleBridgeQuote(
   throw new Error(`Bridge ${bridge} is not available. Only SideShift is supported in bot mode.`);
 }
 
-/**
- * Get supported bridges for a route
- */
 export function getSupportedBridges(fromChain: string, toChain: string): string[] {
-  const bridges: string[] = ['sideshift'];
+  const bridges = new Set<string>(['sideshift']);
 
   for (const [name, config] of Object.entries(BRIDGE_CONFIGS)) {
     if (
       config.supportedChains.includes(fromChain.toLowerCase()) &&
       config.supportedChains.includes(toChain.toLowerCase())
     ) {
-      bridges.push(name);
+      bridges.add(name);
     }
   }
 
-  return bridges;
+  return Array.from(bridges);
 }
 
-/**
- * Get the best quote based on priority
- */
 export function getBestQuote(
   quotes: BridgeQuote[],
   priority: BridgePriority = 'balanced'
@@ -344,58 +312,43 @@ export function getBestQuote(
   }
 }
 
-/**
- * Calculate a score for a quote (for balanced ranking)
- */
 function calculateScore(quote: BridgeQuote): number {
   let score = 0;
 
-  // Fee (25 points max)
   const fee = Number(quote.totalFee || '0');
   score += Math.max(0, 25 - fee * 100);
 
-  // Speed (20 points max)
   const time = quote.estimatedTime?.max || 60;
   score += Math.max(0, 20 - time / 3);
 
-  // Reliability (15 points max)
   score += (quote.confidence || 80) * 0.15;
 
   return score;
 }
 
-/**
- * Format quote for display
- */
 export function formatQuoteForDisplay(quote: BridgeQuote): string {
   const lines: string[] = [];
-  
+
   lines.push(`🌉 ${quote.displayName}`);
   lines.push(`💰 You receive: ${quote.toAmount} ${quote.toToken}`);
   lines.push(`⏱️ Time: ${quote.estimatedTime?.min || '?'}-${quote.estimatedTime?.max || '?'} min`);
   lines.push(`📊 Rate: 1 ${quote.fromToken} = ${quote.rate} ${quote.toToken}`);
-  
+
   if (quote.instant) {
     lines.push(`⚡ Instant execution`);
   }
-  
+
   lines.push(`✅ Reliability: ${quote.confidence}%`);
 
   return lines.join('\n');
 }
 
-/**
- * Format multiple quotes for selection
- */
 export function formatQuotesForSelection(quotes: BridgeQuote[]): string {
   if (quotes.length === 0) {
     return 'No bridge quotes available for this route.';
   }
 
-  const lines: string[] = [
-    '🌉 Available Bridges:',
-    '',
-  ];
+  const lines: string[] = ['🌉 Available Bridges:', ''];
 
   quotes.forEach((quote, index) => {
     lines.push(`${index + 1}. ${quote.displayName}`);

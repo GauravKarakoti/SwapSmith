@@ -19,17 +19,15 @@ export class TrailingStopWorker {
     this.bot = bot;
 
     logger.info('🚀 Starting Trailing Stop Worker...');
-
     this.checkTrailingStops();
-    this.intervalId = setInterval(
-      () => this.checkTrailingStops(),
-      CHECK_INTERVAL_MS
-    );
+    this.intervalId = setInterval(() => this.checkTrailingStops(), CHECK_INTERVAL_MS);
   }
 
   public stop() {
-    if (this.intervalId) clearInterval(this.intervalId);
-    this.intervalId = null;
+    if (this.intervalId) {
+      clearInterval(this.intervalId);
+      this.intervalId = null;
+    }
     this.isRunning = false;
     logger.info('🛑 Trailing Stop Worker stopped.');
   }
@@ -39,27 +37,19 @@ export class TrailingStopWorker {
       const activeOrders = await db
         .select()
         .from(trailingStopOrders)
-        .where(
-          and(
-            eq(trailingStopOrders.isActive, true),
-            eq(trailingStopOrders.status, 'pending')
-          )
-        );
+        .where(and(eq(trailingStopOrders.isActive, true), eq(trailingStopOrders.status, 'pending')));
 
       if (activeOrders.length === 0) return;
 
       logger.info(`🔍 Checking ${activeOrders.length} trailing stop orders`);
 
-      const assets = Array.from(
-        new Set(activeOrders.map(o => o.fromAsset.toUpperCase()))
-      );
-
+      const assets = Array.from(new Set(activeOrders.map((o) => o.fromAsset.toUpperCase())));
       const prices = await getMultiplePrices(assets);
 
       for (const order of activeOrders) {
         const currentPrice = prices[order.fromAsset.toUpperCase()];
 
-        if (currentPrice == null) {
+        if (currentPrice == null || !Number.isFinite(currentPrice)) {
           logger.warn(`⚠️ No price for ${order.fromAsset}, skipping ${order.id}`);
           continue;
         }
@@ -76,17 +66,21 @@ export class TrailingStopWorker {
     currentPrice: number
   ) {
     try {
-      let peakPrice = order.peakPrice
-        ? parseFloat(order.peakPrice.toString())
-        : currentPrice;
+      const parsedPeak = order.peakPrice ? parseFloat(order.peakPrice.toString()) : currentPrice;
+      let peakPrice = Number.isFinite(parsedPeak) ? parsedPeak : currentPrice;
 
       if (currentPrice > peakPrice) {
         peakPrice = currentPrice;
         logger.info(`📈 New peak for ${order.id}: $${peakPrice}`);
       }
 
-      const triggerPrice =
-        peakPrice * (1 - parseFloat(order.trailingPercentage.toString()) / 100); // Convert numeric to number
+      const trailingPct = parseFloat(order.trailingPercentage.toString());
+      if (!Number.isFinite(trailingPct) || trailingPct <= 0 || trailingPct >= 100) {
+        logger.warn(`⚠️ Invalid trailing percentage for order ${order.id}: ${order.trailingPercentage}`);
+        return;
+      }
+
+      const triggerPrice = peakPrice * (1 - trailingPct / 100);
 
       await db
         .update(trailingStopOrders)
@@ -99,12 +93,7 @@ export class TrailingStopWorker {
         .where(eq(trailingStopOrders.id, order.id));
 
       if (currentPrice <= triggerPrice) {
-        await this.triggerTrailingStop(
-          order,
-          currentPrice,
-          peakPrice,
-          triggerPrice
-        );
+        await this.triggerTrailingStop(order, currentPrice, peakPrice, triggerPrice);
       }
     } catch (error) {
       logger.error(`❌ Error processing order ${order.id}`, error);
@@ -131,10 +120,10 @@ export class TrailingStopWorker {
         await this.bot.telegram.sendMessage(
           Number(order.telegramId),
           `🚨 *Trailing Stop Triggered!*\n\n` +
-          `*${order.fromAsset} → ${order.toAsset}*\n` +
-          `Amount: ${order.fromAmount}\n` +
-          `Peak: $${peakPrice.toLocaleString()}\n` +
-          `Trigger: $${triggerPrice.toLocaleString()}`,
+            `*${order.fromAsset} → ${order.toAsset}*\n` +
+            `Amount: ${order.fromAmount}\n` +
+            `Peak: $${peakPrice.toLocaleString()}\n` +
+            `Trigger: $${triggerPrice.toLocaleString()}`,
           { parse_mode: 'Markdown' }
         );
       }
@@ -145,8 +134,8 @@ export class TrailingStopWorker {
         .update(trailingStopOrders)
         .set({
           status: 'failed',
-          error:
-            error instanceof Error ? error.message : 'Unknown error',
+          isActive: false,
+          error: error instanceof Error ? error.message : 'Unknown error',
         })
         .where(eq(trailingStopOrders.id, order.id));
     }
@@ -158,12 +147,17 @@ export class TrailingStopWorker {
         throw new Error('Missing settle address');
       }
 
+      const amount = parseFloat(order.fromAmount.toString());
+      if (!Number.isFinite(amount) || amount <= 0) {
+        throw new Error('Invalid order amount');
+      }
+
       const quote = await createQuote(
         order.fromAsset,
         order.fromNetwork || 'ethereum',
         order.toAsset,
         order.toNetwork || 'ethereum',
-        parseFloat(order.fromAmount.toString()),
+        amount,
         process.env['SIDESHIFT_CLIENT_IP'] || '127.0.0.1'
       );
 
@@ -171,11 +165,7 @@ export class TrailingStopWorker {
         throw new Error(quote.error.message);
       }
 
-      const sideshiftOrder = await createOrder(
-        quote.id,
-        order.settleAddress,
-        order.settleAddress
-      );
+      const sideshiftOrder = await createOrder(quote.id, order.settleAddress, order.settleAddress);
 
       await db
         .update(trailingStopOrders)
@@ -189,14 +179,13 @@ export class TrailingStopWorker {
         await this.bot.telegram.sendMessage(
           Number(order.telegramId),
           `✅ *Trailing Stop Executed!*\n\n` +
-          `Deposit: ${quote.depositAmount} ${quote.depositCoin}\n` +
-          `To: \`${sideshiftOrder.depositAddress}\``,
+            `Deposit: ${quote.depositAmount} ${quote.depositCoin}\n` +
+            `To: \`${sideshiftOrder.depositAddress}\``,
           { parse_mode: 'Markdown' }
         );
       }
     } catch (error) {
-      const message =
-        error instanceof Error ? error.message : 'Unknown error';
+      const message = error instanceof Error ? error.message : 'Unknown error';
 
       await db
         .update(trailingStopOrders)

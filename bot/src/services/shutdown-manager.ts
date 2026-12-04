@@ -1,10 +1,3 @@
-/**
- * Shutdown Manager
- * 
- * Centralized graceful shutdown handler for all bot workers and services.
- * Ensures all background processes complete before process termination.
- */
-
 import logger from './logger';
 
 export interface ShutdownHandler {
@@ -17,17 +10,11 @@ export class ShutdownManager {
   private handlers: ShutdownHandler[] = [];
   private isShuttingDown = false;
 
-  /**
-   * Register a service or worker for graceful shutdown
-   */
   register(handler: ShutdownHandler): void {
     this.handlers.push(handler);
     logger.info(`[ShutdownManager] Registered: ${handler.name}`);
   }
 
-  /**
-   * Execute graceful shutdown for all registered handlers
-   */
   async shutdown(signal: string): Promise<void> {
     if (this.isShuttingDown) {
       logger.warn('[ShutdownManager] Shutdown already in progress');
@@ -41,16 +28,16 @@ export class ShutdownManager {
 
     for (const handler of this.handlers) {
       const timeout = handler.timeout || 10000;
-      
+      let timerId: NodeJS.Timeout | undefined;
+
       try {
         logger.info(`[ShutdownManager] Stopping ${handler.name}...`);
-        
-        // Wrap stop call with timeout
+
         await Promise.race([
-          Promise.resolve(handler.stop()),
-          new Promise((_, reject) => 
-            setTimeout(() => reject(new Error(`Timeout after ${timeout}ms`)), timeout)
-          )
+          Promise.resolve().then(() => handler.stop()),
+          new Promise((_, reject) => {
+            timerId = setTimeout(() => reject(new Error(`Timeout after ${timeout}ms`)), timeout);
+          }),
         ]);
 
         results.push({ name: handler.name, success: true });
@@ -59,42 +46,35 @@ export class ShutdownManager {
         const err = error instanceof Error ? error : new Error(String(error));
         results.push({ name: handler.name, success: false, error: err });
         logger.error(`[ShutdownManager] ❌ ${handler.name} failed to stop:`, err.message);
+      } finally {
+        if (timerId) clearTimeout(timerId);
       }
     }
 
-    // Summary
-    const successful = results.filter(r => r.success).length;
-    const failed = results.filter(r => !r.success).length;
-    
+    const successful = results.filter((r) => r.success).length;
+    const failed = results.filter((r) => !r.success).length;
+
     logger.info(`[ShutdownManager] Shutdown complete: ${successful} successful, ${failed} failed`);
 
     if (failed > 0) {
-      logger.warn('[ShutdownManager] Some services failed to stop gracefully:', 
-        results.filter(r => !r.success).map(r => r.name)
+      logger.warn(
+        '[ShutdownManager] Some services failed to stop gracefully:',
+        results.filter((r) => !r.success).map((r) => r.name)
       );
     }
   }
 
-  /**
-   * Get shutdown status
-   */
   isShutdown(): boolean {
     return this.isShuttingDown;
   }
 }
 
-/**
- * Global shutdown manager instance
- */
 export const shutdownManager = new ShutdownManager();
 
-/**
- * Register process signal handlers for graceful shutdown
- */
 export function registerProcessHandlers(onShutdown: (signal: string) => Promise<void>): void {
   const signals: NodeJS.Signals[] = ['SIGTERM', 'SIGINT', 'SIGUSR2'];
 
-  signals.forEach(signal => {
+  signals.forEach((signal) => {
     process.once(signal, async () => {
       logger.info(`[Process] Received ${signal}`);
       try {
@@ -107,13 +87,11 @@ export function registerProcessHandlers(onShutdown: (signal: string) => Promise<
     });
   });
 
-  // Handle uncaught exceptions
   process.on('uncaughtException', (error) => {
     logger.error('[Process] Uncaught exception:', error);
     onShutdown('uncaughtException').finally(() => process.exit(1));
   });
 
-  // Handle unhandled promise rejections
   process.on('unhandledRejection', (reason, promise) => {
     logger.error('[Process] Unhandled promise rejection:', { reason, promise });
     onShutdown('unhandledRejection').finally(() => process.exit(1));
