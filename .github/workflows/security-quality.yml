@@ -17,47 +17,7 @@ jobs:
   security-scan:
     name: Security Scan
     runs-on: ubuntu-latest
-    
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-
-      - name: Install dependencies - Shared
-        working-directory: shared
-        run: npm ci
-
-      - name: Install dependencies - Frontend
-        working-directory: frontend
-        run: npm ci
-
-      - name: Install dependencies - Bot
-        working-directory: bot
-        run: npm ci
-
-      - name: Run npm audit - Shared
-        working-directory: shared
-        continue-on-error: true
-        run: npm audit --json > shared-audit.json || true
-
-      - name: Run npm audit - Frontend
-        working-directory: frontend
-        continue-on-error: true
-        run: npm audit --json > frontend-audit.json || true
-
-      - name: Run npm audit - Bot
-        working-directory: bot
-        continue-on-error: true
-        run: npm audit --json > bot-audit.json || true
-
-  type-check:
-    name: Type Checking
-    runs-on: ubuntu-latest
-    
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -84,6 +44,55 @@ jobs:
         working-directory: bot
         run: npm ci
 
+      - name: Run npm audit - Shared
+        working-directory: shared
+        continue-on-error: true
+        run: npm audit --audit-level=high --json > shared-audit.json
+
+      - name: Run npm audit - Frontend
+        working-directory: frontend
+        continue-on-error: true
+        run: npm audit --audit-level=high --json > frontend-audit.json
+
+      - name: Run npm audit - Bot
+        working-directory: bot
+        continue-on-error: true
+        run: npm audit --audit-level=high --json > bot-audit.json
+
+  type-check:
+    name: Type Checking
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: |
+            shared/package-lock.json
+            frontend/package-lock.json
+            bot/package-lock.json
+
+      - name: Install dependencies - Shared
+        working-directory: shared
+        run: npm ci
+
+      - name: Install dependencies - Frontend
+        working-directory: frontend
+        run: npm ci
+
+      - name: Install dependencies - Bot
+        working-directory: bot
+        run: npm ci
+
+      - name: Build Shared (for generated declarations)
+        working-directory: shared
+        run: npm run build
+
       - name: Type check - Shared
         working-directory: shared
         run: npx tsc --noEmit
@@ -99,7 +108,7 @@ jobs:
   format-check:
     name: Format & Style Check
     runs-on: ubuntu-latest
-    
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -117,12 +126,12 @@ jobs:
 
       - name: Run ESLint
         working-directory: frontend
-        run: npm run lint -- --max-warnings=5 2>&1 || echo "Linting issues found (review required)"
+        run: npm run lint -- --max-warnings=5
 
   dependency-updates:
     name: Check Dependency Updates
     runs-on: ubuntu-latest
-    
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -131,21 +140,14 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '20'
-          cache: 'npm'
-          cache-dependency-path: |
-            shared/package-lock.json
-            frontend/package-lock.json
-            bot/package-lock.json
 
       - name: Check for outdated dependencies
         run: |
           echo "=== Checking Shared Dependencies ==="
-          cd shared && npm outdated || true
-          cd $GITHUB_WORKSPACE
+          (cd shared && npm outdated) || true
           echo ""
           echo "=== Checking Frontend Dependencies ==="
-          cd frontend && npm outdated || true
-          cd $GITHUB_WORKSPACE
+          (cd frontend && npm outdated) || true
           echo ""
           echo "=== Checking Bot Dependencies ==="
-          cd bot && npm outdated || true
+          (cd bot && npm outdated) || true

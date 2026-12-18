@@ -52,7 +52,6 @@ export class FixedWindowLimiter {
     }
 
     current.count += 1;
-    this.counters.set(key, current);
     return {
       allowed: true,
       remaining: Math.max(rule.max - current.count, 0),
@@ -135,9 +134,7 @@ export const createBotRateLimitMiddleware = (
 
   return async (ctx, next) => {
     const nowMs = Date.now();
-    const ruleChecks: RuleCheck[] = [
-      { key: 'global:all', rule: mergedConfig.global },
-    ];
+    const ruleChecks: RuleCheck[] = [{ key: 'global:all', rule: mergedConfig.global }];
 
     const userId = ctx.from?.id;
     if (userId) {
@@ -163,6 +160,14 @@ export const createBotRateLimitMiddleware = (
 
     if (!blocked) {
       return next();
+    }
+
+    // Prune stale notification timestamps periodically
+    if (lastNotifiedAt.size > 1000) {
+      const cutoff = nowMs - Math.max(mergedConfig.notifyCooldownMs * 2, 60_000);
+      for (const [key, ts] of lastNotifiedAt) {
+        if (ts < cutoff) lastNotifiedAt.delete(key);
+      }
     }
 
     const shouldNotify =

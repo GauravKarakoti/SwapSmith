@@ -7,6 +7,7 @@ import { getMultiplePrices } from '../services/price-monitor';
 import { createQuote, createOrder } from '../services/sideshift-client';
 
 const CHECK_INTERVAL_MS = 60 * 1000;
+const SIDESHIFT_CLIENT_IP = process.env['SIDESHIFT_CLIENT_IP'] || '127.0.0.1';
 
 export class TrailingStopWorker {
   private intervalId: NodeJS.Timeout | null = null;
@@ -107,14 +108,13 @@ export class TrailingStopWorker {
     triggerPrice: number
   ) {
     try {
-      await db
+      const claimed = await db
         .update(trailingStopOrders)
-        .set({
-          status: 'triggered',
-          isActive: false,
-          triggeredAt: new Date(),
-        })
-        .where(eq(trailingStopOrders.id, order.id));
+        .set({ status: 'triggered', isActive: false, triggeredAt: new Date() })
+        .where(and(eq(trailingStopOrders.id, order.id), eq(trailingStopOrders.isActive, true)))
+        .returning();
+
+      if (claimed.length === 0) return;
 
       if (this.bot && order.telegramId) {
         await this.bot.telegram.sendMessage(
@@ -143,14 +143,10 @@ export class TrailingStopWorker {
 
   private async executeSwap(order: typeof trailingStopOrders.$inferSelect) {
     try {
-      if (!order.settleAddress) {
-        throw new Error('Missing settle address');
-      }
+      if (!order.settleAddress) throw new Error('Missing settle address');
 
       const amount = parseFloat(order.fromAmount.toString());
-      if (!Number.isFinite(amount) || amount <= 0) {
-        throw new Error('Invalid order amount');
-      }
+      if (!Number.isFinite(amount) || amount <= 0) throw new Error('Invalid order amount');
 
       const quote = await createQuote(
         order.fromAsset,
@@ -158,21 +154,21 @@ export class TrailingStopWorker {
         order.toAsset,
         order.toNetwork || 'ethereum',
         amount,
-        process.env['SIDESHIFT_CLIENT_IP'] || '127.0.0.1'
+        SIDESHIFT_CLIENT_IP
       );
 
-      if (quote.error) {
-        throw new Error(quote.error.message);
-      }
+      if (quote.error) throw new Error(quote.error.message);
 
-      const sideshiftOrder = await createOrder(quote.id, order.settleAddress, order.settleAddress);
+      const sideshiftOrder = await createOrder(
+        quote.id,
+        order.settleAddress,
+        order.settleAddress,
+        SIDESHIFT_CLIENT_IP
+      );
 
       await db
         .update(trailingStopOrders)
-        .set({
-          status: 'completed',
-          sideshiftOrderId: sideshiftOrder.id,
-        })
+        .set({ status: 'completed', sideshiftOrderId: sideshiftOrder.id })
         .where(eq(trailingStopOrders.id, order.id));
 
       if (this.bot && order.telegramId) {
@@ -180,13 +176,12 @@ export class TrailingStopWorker {
           Number(order.telegramId),
           `✅ *Trailing Stop Executed!*\n\n` +
             `Deposit: ${quote.depositAmount} ${quote.depositCoin}\n` +
-            `To: \`${sideshiftOrder.depositAddress}\``,
+            `To: \`${typeof sideshiftOrder.depositAddress === 'string' ? sideshiftOrder.depositAddress : sideshiftOrder.depositAddress.address}\``,
           { parse_mode: 'Markdown' }
         );
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Unknown error';
-
       await db
         .update(trailingStopOrders)
         .set({ status: 'failed', error: message })

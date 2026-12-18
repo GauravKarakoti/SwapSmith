@@ -5,7 +5,6 @@ import { adminAuth } from '@/lib/firebase-admin';
 // GET /api/swap-history - Get user's swap history
 export async function GET(request: NextRequest) {
   try {
-    // 🔐 Firebase authentication
     const authHeader = request.headers.get('authorization');
     if (!authHeader?.startsWith('Bearer ')) {
       return NextResponse.json({ error: 'Unauthorized: No token provided' }, { status: 401 });
@@ -24,32 +23,27 @@ export async function GET(request: NextRequest) {
 
     const { searchParams } = new URL(request.url);
     const userId = searchParams.get('userId');
-    const limit = parseInt(searchParams.get('limit') || '50');
+    const parsedLimit = Number.parseInt(searchParams.get('limit') || '50', 10);
+    const limit = Number.isFinite(parsedLimit) ? Math.min(Math.max(parsedLimit, 1), 100) : 50;
 
     if (!userId) {
-      return NextResponse.json(
-        { error: 'userId is required' },
-        { status: 400 }
-      );
+      return NextResponse.json({ error: 'userId is required' }, { status: 400 });
     }
 
-    // 🔐 IDOR protection: Ensure user can only access their own swap history
     if (userId !== authenticatedUserId) {
       return NextResponse.json({ error: 'Forbidden: User ID mismatch' }, { status: 403 });
     }
 
     const history = await getSwapHistory(userId, limit);
 
-    return NextResponse.json({
-      success: true,
-      history,
-      count: history.length,
-    }, {
-      headers: {
-        'Cache-Control': 'private, s-maxage=30, stale-while-revalidate=60',
+    return NextResponse.json(
+      { success: true, history, count: history.length },
+      {
+        headers: {
+          'Cache-Control': 'private, s-maxage=30, stale-while-revalidate=60',
+        },
       }
-    });
-
+    );
   } catch (error) {
     console.error('Error fetching swap history:', error);
     return NextResponse.json(

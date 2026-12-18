@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   frontend:
     build:
@@ -9,11 +7,9 @@ services:
     ports:
       - "3002:3000"
     environment:
-      # Non-sensitive environment variables
       - NODE_ENV=production
       - NEXT_TELEMETRY_DISABLED=1
       - NEXT_PUBLIC_APP_URL=http://localhost:3002
-      # Database connection
       - DATABASE_URL=postgres://postgres:postgres@db:5432/swapsmith
     secrets:
       - groq_api_key
@@ -21,7 +17,6 @@ services:
       - brevo_api_key
       - reward_token_private_key
     env_file:
-      # Only for non-sensitive public variables
       - ./frontend/.env.public
     restart: unless-stopped
     networks:
@@ -29,7 +24,7 @@ services:
     depends_on:
       db:
         condition: service_healthy
-  
+
   bot:
     build:
       context: .
@@ -37,7 +32,6 @@ services:
     container_name: swapsmith-bot
     restart: unless-stopped
     environment:
-      # Non-sensitive environment variables
       - NODE_ENV=production
       - PORT=3000
       - DATABASE_URL=postgres://postgres:postgres@db:5432/swapsmith
@@ -48,9 +42,8 @@ services:
       - sideshift_api_key
       - walletconnect_project_id
     env_file:
-      # Only for non-sensitive public variables
       - ./bot/.env.public
-    command: sh -c "chmod +x ./scripts/wait-for-db-and-migrate.sh && ./scripts/wait-for-db-and-migrate.sh"
+    command: ["sh", "./scripts/wait-for-db-and-migrate.sh"]
     depends_on:
       db:
         condition: service_healthy
@@ -58,7 +51,7 @@ services:
       - swapsmith-net
 
   db:
-    image: postgres:15
+    image: postgres:15-alpine
     container_name: swapsmith-db
     environment:
       POSTGRES_USER: postgres

@@ -332,9 +332,11 @@ const schema = {
 // In-memory fallback for development or connection issues
 const memoryState = new Map<number, any>();
 
-const connectionString = process.env['DATABASE_URL']!;
+const connectionString = process.env['DATABASE_URL'];
+if (!connectionString) {
+  throw new Error('DATABASE_URL environment variable is required');
+}
 const client = neon(connectionString);
-// Initialize drizzle with schema to fix type inference issues
 export const db = drizzle(client, { schema });
 
 // Type exports for backward compatibility
@@ -380,12 +382,15 @@ export interface DelayedOrder {
 // NEW: Address Book Resolution
 export async function resolveNickname(telegramId: number, nickname: string): Promise<string | null> {
   try {
-    const result = await db.select({ address: addressBook.address })
+    const result = await db
+      .select({ address: addressBook.address })
       .from(addressBook)
-      .where(and(
-        eq(addressBook.telegramId, telegramId),
-        eq(addressBook.label, nickname.toLowerCase())
-      ))
+      .where(
+        and(
+          eq(addressBook.telegramId, telegramId),
+          eq(addressBook.label, nickname.trim().toLowerCase())
+        )
+      )
       .limit(1);
 
     return result[0]?.address || null;
@@ -393,7 +398,6 @@ export async function resolveNickname(telegramId: number, nickname: string): Pro
     logger.error('Error resolving nickname:', error);
     return null;
   }
-
 }
 
 export async function getUser(telegramId: number): Promise<User | undefined> {
@@ -834,7 +838,7 @@ export async function updateLimitOrderStatus(
   sideshiftOrderId?: string,
   error?: string
 ) {
-  const updateData: any = { status };
+  const updateData: Partial<typeof limitOrders.$inferInsert> = { status };
 
   if (sideshiftOrderId) updateData.sideShiftOrderId = sideshiftOrderId;
   if (error) updateData.error = error;
@@ -846,9 +850,7 @@ export async function updateLimitOrderStatus(
     updateData.isActive = 0;
   }
 
-  await db.update(limitOrders)
-    .set(updateData)
-    .where(eq(limitOrders.id, orderId));
+  await db.update(limitOrders).set(updateData).where(eq(limitOrders.id, orderId));
 }
 
 
@@ -959,39 +961,34 @@ export async function getUserStakeOrders(telegramId: number): Promise<StakeOrder
     .limit(20);
 }
 
-/**
- * Update swap status for a stake order
- */
 export async function updateStakeOrderSwapStatus(
   sideshiftOrderId: string,
   swapStatus: string,
   settleAmount?: string
 ): Promise<void> {
-  const updateData: any = {
+  const updateData: Partial<typeof stakeOrders.$inferInsert> = {
     swapStatus,
-    updatedAt: new Date()
+    updatedAt: new Date(),
   };
 
   if (settleAmount) {
     updateData.settleAmount = settleAmount;
   }
 
-  await db.update(stakeOrders)
+  await db
+    .update(stakeOrders)
     .set(updateData)
     .where(eq(stakeOrders.sideshiftOrderId, sideshiftOrderId));
 }
 
-/**
- * Update stake status for a stake order
- */
 export async function updateStakeOrderStakeStatus(
   sideshiftOrderId: string,
   stakeStatus: string,
   stakeTxHash?: string
 ): Promise<void> {
-  const updateData: any = {
+  const updateData: Partial<typeof stakeOrders.$inferInsert> = {
     stakeStatus,
-    updatedAt: new Date()
+    updatedAt: new Date(),
   };
 
   if (stakeTxHash) {
@@ -1002,7 +999,8 @@ export async function updateStakeOrderStakeStatus(
     updateData.completedAt = new Date();
   }
 
-  await db.update(stakeOrders)
+  await db
+    .update(stakeOrders)
     .set(updateData)
     .where(eq(stakeOrders.sideshiftOrderId, sideshiftOrderId));
 }

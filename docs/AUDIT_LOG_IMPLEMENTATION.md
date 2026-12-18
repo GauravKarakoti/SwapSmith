@@ -13,7 +13,15 @@ This implementation adds a comprehensive audit logging system for tracking all p
 ### Database Connection Pattern
 - Prefer the existing shared database helper modules (e.g., `frontend/lib/database.ts`, `frontend/lib/admin-service.ts`) which create and reuse a single `db` instance per module
 - New routes and handlers should import the shared `db` (or helper functions that use it) instead of creating their own connections
-- For exceptional cases (e.g., standalone scripts) where shared helpers cannot be used, initialize a module-local instance with: `const rawSql = neon(process.env.DATABASE_URL!); const db = drizzle(rawSql);`
+- For exceptional cases (e.g., standalone scripts) where shared helpers cannot be used, guard `DATABASE_URL` before initializing a module-local instance
+```typescript
+const connectionString = process.env['DATABASE_URL'];
+if (!connectionString) {
+  throw new Error('DATABASE_URL environment variable is required');
+}
+const rawSql = neon(connectionString);
+const db = drizzle(rawSql);
+```
 
 ## Database Schema Changes
 
@@ -134,8 +142,8 @@ The audit log link is automatically shown in the admin navbar for users with `su
 ## Security Features
 
 1. **Access Control:**
-   - Only `super_admin` role can access audit logs
-   - Attempting to access as non-super_admin returns 403 Forbidden
+   - Only `super_admin` role can access `/admin/audit-log` (403 Forbidden for non-super_admin users)
+   - `/api/health?detailed=true` verifies Firebase ID tokens via `adminAuth.verifyIdToken` (separate from the `super_admin` gate on `/api/admin/audit-log`)
 
 2. **Data Protection:**
    - API keys are redacted as `***REDACTED***` in audit logs
@@ -152,7 +160,7 @@ The audit log link is automatically shown in the admin navbar for users with `su
 
 ## Testing Checklist
 
-- [ ] **Database Migration:**
+- [ ] **Database Migration** (verify against a live/staging CI run, not static assumptions):
   - [ ] Run `npm run db:gen` successfully
   - [ ] Apply migration with `npm run db:push`
   - [ ] Verify table and indexes exist in database
@@ -172,9 +180,10 @@ The audit log link is automatically shown in the admin navbar for users with `su
   - [ ] Pagination works correctly
   - [ ] Metadata viewer expands and shows JSON
 
-- [ ] **Security:**
+- [ ] **Security** (verify via automated/integration CI checks):
   - [ ] API keys are redacted in audit logs
-  - [ ] Non-super_admin users get 403 on API endpoint
+  - [ ] Non-super_admin users get 403 on `/api/admin/audit-log`
+  - [ ] Unauthenticated or invalid tokens get 401 on `/api/health?detailed=true`
   - [ ] IP addresses are captured correctly
   - [ ] Audit logging doesn't break on errors
 

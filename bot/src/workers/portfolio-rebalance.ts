@@ -7,7 +7,8 @@ const CHECK_INTERVAL_MS = 5 * 60 * 1000;
 
 export class PortfolioRebalanceWorker {
   private intervalId: NodeJS.Timeout | null = null;
-  private isRunning: boolean = false;
+  private isRunning = false;
+  private isChecking = false;
   private bot: Telegraf | null = null;
 
   public async start(bot: Telegraf) {
@@ -33,6 +34,12 @@ export class PortfolioRebalanceWorker {
   }
 
   private async checkPortfolios() {
+    if (this.isChecking) {
+      logger.debug('⏳ Skipping portfolio check — previous cycle still running.');
+      return;
+    }
+
+    this.isChecking = true;
     try {
       logger.info('🔍 Checking portfolios for rebalancing...');
       const result = await checkAndRebalancePortfolios();
@@ -43,6 +50,8 @@ export class PortfolioRebalanceWorker {
       }
     } catch (error) {
       logger.error('❌ Error in Portfolio Rebalance Worker:', error);
+    } finally {
+      this.isChecking = false;
     }
   }
 
@@ -50,10 +59,7 @@ export class PortfolioRebalanceWorker {
     portfolioTargetId: number,
     telegramId?: number,
     settleAddress?: string
-  ): Promise<{
-    success: boolean;
-    message: string;
-  }> {
+  ): Promise<{ success: boolean; message: string }> {
     try {
       logger.info(`🔄 Manual rebalance triggered for portfolio ${portfolioTargetId}`);
       const analysis = await analyzePortfolioDrift(portfolioTargetId);

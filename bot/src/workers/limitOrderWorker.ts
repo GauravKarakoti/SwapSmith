@@ -9,10 +9,12 @@ import { bridgeAggregator, createBridgeOrder } from '../../../shared/services/br
 import { routeOptimizer } from '../../../shared/services/route-optimizer';
 
 const CHECK_INTERVAL_MS = 60 * 1000;
+const MAX_RETRIES = 5;
 
 export class LimitOrderWorker {
   private intervalId: NodeJS.Timeout | null = null;
-  private isRunning: boolean = false;
+  private isRunning = false;
+  private isChecking = false;
   private symbolToIdMap: Map<string, string> = new Map();
   private bot: Telegraf | null = null;
 
@@ -70,6 +72,9 @@ export class LimitOrderWorker {
   }
 
   private async checkOrders() {
+    if (this.isChecking) return;
+    this.isChecking = true;
+
     try {
       const pendingOrders = await db
         .select()
@@ -92,9 +97,7 @@ export class LimitOrderWorker {
       const assetsToFetch = new Set<string>();
       for (const order of pendingOrders) {
         const asset = (order.conditionAsset || order.fromAsset || '').toUpperCase();
-        if (asset) {
-          assetsToFetch.add(asset);
-        }
+        if (asset) assetsToFetch.add(asset);
       }
 
       const prices = await this.fetchPrices(Array.from(assetsToFetch));
@@ -115,6 +118,8 @@ export class LimitOrderWorker {
       }
     } catch (error) {
       logger.error('❌ Error in Limit Order Worker loop:', error);
+    } finally {
+      this.isChecking = false;
     }
   }
 
@@ -138,10 +143,7 @@ export class LimitOrderWorker {
 
     try {
       const response = await axios.get('https://api.coingecko.com/api/v3/simple/price', {
-        params: {
-          ids: idsToFetch.join(','),
-          vs_currencies: 'usd',
-        },
+        params: { ids: idsToFetch.join(','), vs_currencies: 'usd' },
         timeout: 10000,
       });
 
@@ -165,21 +167,14 @@ export class LimitOrderWorker {
 
   private isConditionMet(order: LimitOrder, currentPrice: number): boolean {
     const { conditionOperator, conditionValue, targetPrice } = order;
-    const rawTarget = conditionValue !== null && conditionValue !== undefined
-      ? Number(conditionValue)
-      : parseFloat(targetPrice || '');
+    const rawTarget =
+      conditionValue !== null && conditionValue !== undefined
+        ? Number(conditionValue)
+        : parseFloat(targetPrice || '');
 
-    if (!Number.isFinite(rawTarget) || rawTarget <= 0) {
-      return false;
-    }
-
-    if (conditionOperator === 'gt') {
-      return currentPrice > rawTarget;
-    }
-    if (conditionOperator === 'lt') {
-      return currentPrice < rawTarget;
-    }
-
+    if (!Number.isFinite(rawTarget) || rawTarget <= 0) return false;
+    if (conditionOperator === 'gt') return currentPrice > rawTarget;
+    if (conditionOperator === 'lt') return currentPrice < rawTarget;
     return false;
   }
 
@@ -187,90 +182,90 @@ export class LimitOrderWorker {
     const asset = (order.conditionAsset || order.fromAsset || '').toUpperCase();
     const target = order.conditionValue ?? order.targetPrice;
 
-    logger.info(`⚡ Condition met for Order #${order.id}: ${asset} is ${triggerPrice} (Target: ${order.conditionOperator} ${target})`);
+    logger.info(
+      `⚡ Condition met for Order #${order.id}: ${asset} is ${triggerPrice} (Target: ${order.conditionOperator} ${target})`
+    );
 
+    // 1. Atomic DB claim inside a short transaction so long HTTP calls don't hold locks
+    const claimed = await db.transaction(async (tx) => {
+      return tx
+        .update(limitOrders)
+        .set({ status: 'executing' })
+        .where(and(eq(limitOrders.id, order.id), eq(limitOrders.status, 'pending'), eq(limitOrders.isActive, 1)))
+        .returning();
+    });
+
+    if (claimed.length === 0) {
+      logger.warn(`⚠️ Order #${order.id} was already picked up or cancelled.`);
+      return;
+    }
+
+    // 2. Execute external route quoting & bridge order creation outside the transaction
     try {
-      await db.transaction(async (tx) => {
-        const result = await tx
-          .update(limitOrders)
-          .set({ status: 'executing' })
-          .where(and(eq(limitOrders.id, order.id), eq(limitOrders.status, 'pending')))
-          .returning();
+      const settleAddress = order.settleAddress || user?.walletAddress;
+      if (!settleAddress) {
+        throw new Error('No settle address provided and no wallet linked to user.');
+      }
 
-        if (result.length === 0) {
-          logger.warn(`⚠️ Order #${order.id} was already picked up or cancelled.`);
-          return;
-        }
+      const amountStr = String(order.fromAmount);
+      logger.info(`Optimizing route for ${amountStr} ${order.fromAsset} -> ${order.toAsset}`);
 
-        const settleAddress = order.settleAddress || user?.walletAddress;
-        if (!settleAddress) {
-          throw new Error('No settle address provided and no wallet linked to user.');
-        }
-
-        const amountStr = String(order.fromAmount);
-        logger.info(`Optimizing route for ${amountStr} ${order.fromAsset} -> ${order.toAsset}`);
-
-        const quoteRequest = {
-          fromChain: order.fromNetwork,
-          toChain: order.toNetwork,
-          fromToken: order.fromAsset,
-          toToken: order.toAsset,
-          amount: amountStr,
-          fromAddress: settleAddress,
-          toAddress: settleAddress,
-        };
-
-        const aggregatedQuotes = await bridgeAggregator.getQuotes(quoteRequest);
-        const { recommendedRoute } = routeOptimizer.compareRoutes(aggregatedQuotes.quotes);
-
-        if (!recommendedRoute || !recommendedRoute.quote || recommendedRoute.quote.bridge === 'none') {
-          throw new Error('No viable or profitable route found across bridges under current gas conditions.');
-        }
-
-        const bestQuote = recommendedRoute.quote;
-        logger.info(`Best route found via ${bestQuote.bridge} (Score: ${recommendedRoute.score.toFixed(2)})`);
-
-        const bridgeOrder = await createBridgeOrder(bestQuote.bridge, {
-          quote: bestQuote,
-          receiveAddress: settleAddress,
-          refundAddress: settleAddress,
-        });
-
-        if (!bridgeOrder || !bridgeOrder.orderId) {
-          throw new Error(`Failed to create order on ${bestQuote.bridge}`);
-        }
-
-        await tx
-          .update(limitOrders)
-          .set({ status: 'executed', sideShiftOrderId: bridgeOrder.orderId })
-          .where(eq(limitOrders.id, order.id));
-
-        await addWatchedOrder(Number(order.telegramId), bridgeOrder.orderId, 'pending');
-        logger.info(`✅ Order #${order.id} executed via ${bestQuote.bridge} (Order ID: ${bridgeOrder.orderId})`);
-
-        if (this.bot) {
-          const message =
-            `🚀 *Limit Order Triggered!*\n\n` +
-            `Condition: ${asset} reached ${triggerPrice}\n` +
-            `Route: ${bestQuote.bridge.toUpperCase()} (Optimal Value)\n` +
-            `Swap: ${amountStr} ${order.fromAsset} -> ~${bestQuote.toAmount} ${order.toAsset}\n\n` +
-            `*Action Required:*\n` +
-            `Send ${amountStr} ${order.fromAsset} to:\n` +
-            `\`${bridgeOrder.depositAddress}\`\n\n` +
-            `Order ID: \`${bridgeOrder.orderId}\``;
-
-          try {
-            await this.bot.telegram.sendMessage(Number(order.telegramId), message, { parse_mode: 'Markdown' });
-          } catch (err) {
-            logger.error('Failed to send notification to user:', err);
-          }
-        }
+      const aggregatedQuotes = await bridgeAggregator.getQuotes({
+        fromChain: order.fromNetwork,
+        toChain: order.toNetwork,
+        fromToken: order.fromAsset,
+        toToken: order.toAsset,
+        amount: amountStr,
+        userAddress: settleAddress,
       });
+
+      const { recommendedRoute } = routeOptimizer.compareRoutes(aggregatedQuotes.quotes);
+      if (!recommendedRoute || !recommendedRoute.quote || recommendedRoute.quote.bridge === 'none') {
+        throw new Error('No viable or profitable route found across bridges under current gas conditions.');
+      }
+
+      const bestQuote = recommendedRoute.quote;
+      logger.info(`Best route found via ${bestQuote.bridge} (Score: ${recommendedRoute.score.toFixed(2)})`);
+
+      const bridgeOrder = await createBridgeOrder(bestQuote.bridge, {
+        quote: bestQuote,
+        receiveAddress: settleAddress,
+        refundAddress: settleAddress,
+      });
+
+      if (!bridgeOrder || !bridgeOrder.orderId) {
+        throw new Error(`Failed to create order on ${bestQuote.bridge}`);
+      }
+
+      await db
+        .update(limitOrders)
+        .set({ status: 'executed', sideShiftOrderId: bridgeOrder.orderId })
+        .where(eq(limitOrders.id, order.id));
+
+      await addWatchedOrder(Number(order.telegramId), bridgeOrder.orderId, 'pending');
+      logger.info(`✅ Order #${order.id} executed via ${bestQuote.bridge} (Order ID: ${bridgeOrder.orderId})`);
+
+      if (this.bot) {
+        const message =
+          `🚀 *Limit Order Triggered!*\n\n` +
+          `Condition: ${asset} reached ${triggerPrice}\n` +
+          `Route: ${bestQuote.bridge.toUpperCase()} (Optimal Value)\n` +
+          `Swap: ${amountStr} ${order.fromAsset} -> ~${bestQuote.toAmount} ${order.toAsset}\n\n` +
+          `*Action Required:*\n` +
+          `Send ${amountStr} ${order.fromAsset} to:\n` +
+          `\`${bridgeOrder.depositAddress}\`\n\n` +
+          `Order ID: \`${bridgeOrder.orderId}\``;
+
+        try {
+          await this.bot.telegram.sendMessage(Number(order.telegramId), message, { parse_mode: 'Markdown' });
+        } catch (err) {
+          logger.error('Failed to send notification to user:', err);
+        }
+      }
     } catch (error) {
       logger.error(`❌ Failed to execute order #${order.id}:`, error);
-
-      const MAX_RETRIES = 5;
       const currentRetries = order.retryCount || 0;
+      const errMsg = error instanceof Error ? error.message : 'Unknown error';
 
       if (currentRetries < MAX_RETRIES) {
         const nextRetryCount = currentRetries + 1;
@@ -282,7 +277,7 @@ export class LimitOrderWorker {
           .set({
             retryCount: nextRetryCount,
             retryAfter: nextRetryAfter,
-            error: error instanceof Error ? error.message : 'Unknown error',
+            error: errMsg,
             status: 'pending',
           })
           .where(and(eq(limitOrders.id, order.id), eq(limitOrders.isActive, 1)));
@@ -290,13 +285,13 @@ export class LimitOrderWorker {
         logger.info(`⏳ Scheduled retry ${nextRetryCount}/${MAX_RETRIES} for order #${order.id} at ${nextRetryAfter.toISOString()}`);
       } else {
         logger.warn(`🚫 Max retries reached for order #${order.id}, marking as permanently failed.`);
-        await updateLimitOrderStatus(order.id, 'failed', undefined, error instanceof Error ? error.message : 'Unknown error');
+        await updateLimitOrderStatus(order.id, 'failed', undefined, errMsg);
 
         if (this.bot) {
           try {
             await this.bot.telegram.sendMessage(
               Number(order.telegramId),
-              `⚠️ Limit Order #${order.id} permanently failed after ${MAX_RETRIES} retries due to suboptimal network/route conditions: ${error instanceof Error ? error.message : 'Unknown error'}`
+              `⚠️ Limit Order #${order.id} permanently failed after ${MAX_RETRIES} retries due to suboptimal network/route conditions: ${errMsg}`
             );
           } catch (e) {
             await handleError(

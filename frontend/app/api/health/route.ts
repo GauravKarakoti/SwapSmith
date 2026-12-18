@@ -1,211 +1,122 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { adminAuth } from '@/lib/firebase-admin';
+import logger from '@/lib/logger';
 
-/**
- * Health Check API Route
- * 
- * SECURITY: Two-tier health check system
- * - Public: Basic up/down status only (for load balancers, Docker)
- * - Authenticated: Detailed system information (for admin monitoring)
- * 
- * GET /api/health - Returns basic health status
- * GET /api/health?detailed=true - Returns detailed status (requires admin auth)
- */
+const NO_STORE_HEADERS = {
+  'Cache-Control': 'no-cache, no-store, must-revalidate',
+  'Content-Type': 'application/json',
+};
 
 export async function GET(request: NextRequest) {
   try {
     const { searchParams } = new URL(request.url);
     const detailed = searchParams.get('detailed') === 'true';
-    
-    // SECURITY: Detailed health info requires authentication
+
     if (detailed) {
       const authHeader = request.headers.get('authorization');
-      
       if (!authHeader?.startsWith('Bearer ')) {
         return NextResponse.json(
           { error: 'Unauthorized: Detailed health info requires authentication' },
-          { status: 401 }
+          { status: 401, headers: NO_STORE_HEADERS }
         );
       }
-      
+
       try {
-        const token = authHeader.substring(7);
+        const token = authHeader.slice(7).trim();
         await adminAuth.verifyIdToken(token);
-      } catch (error) {
+      } catch {
         return NextResponse.json(
           { error: 'Unauthorized: Invalid token' },
-          { status: 401 }
+          { status: 401, headers: NO_STORE_HEADERS }
         );
       }
-      
-      // Return detailed health status for authenticated admins
+
       return getDetailedHealthStatus();
     }
-    
-    // SECURITY: Public endpoint returns minimal information
-    // Only basic up/down status for load balancers and Docker health checks
+
     return NextResponse.json(
-      {
-        status: 'healthy',
-        timestamp: new Date().toISOString(),
-      },
-      { 
-        status: 200,
-        headers: {
-          'Cache-Control': 'no-cache, no-store, must-revalidate',
-          'Content-Type': 'application/json',
-        }
-      }
+      { status: 'healthy', timestamp: new Date().toISOString() },
+      { status: 200, headers: NO_STORE_HEADERS }
     );
   } catch (error) {
-    console.error('[Health Check] Error:', error);
-    
-    // SECURITY: Don't leak error details in public endpoint
+    logger.error('[Health Check] Error', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+
     return NextResponse.json(
-      {
-        status: 'unhealthy',
-        timestamp: new Date().toISOString(),
-      },
-      { 
-        status: 503,
-        headers: {
-          'Cache-Control': 'no-cache, no-store, must-revalidate',
-          'Content-Type': 'application/json',
-        }
-      }
+      { status: 'unhealthy', timestamp: new Date().toISOString() },
+      { status: 503, headers: NO_STORE_HEADERS }
     );
   }
 }
 
-/**
- * Get detailed health status (authenticated only)
- */
 async function getDetailedHealthStatus() {
   try {
-    const healthStatus = {
-      status: 'healthy',
-      timestamp: new Date().toISOString(),
-      uptime: process.uptime(),
-      environment: process.env.NODE_ENV || 'development',
-      checks: {
-        memory: getMemoryUsage(),
-        database: await checkDatabaseConnection(),
-        services: checkServicesAvailability(),
-      }
+    const checks = {
+      memory: getMemoryUsage(),
+      database: checkDatabaseConnection(),
+      services: checkServicesAvailability(),
     };
 
-    // Determine overall health
-    const isHealthy = Object.values(healthStatus.checks).every(
-      check => check.status === 'ok' || check.status === 'warning'
+    const isHealthy = Object.values(checks).every(
+      (check) => check.status === 'ok' || check.status === 'warning'
     );
-    
+
     return NextResponse.json(
       {
-        ...healthStatus,
-        status: isHealthy ? 'healthy' : 'unhealthy'
-      },
-      { 
-        status: isHealthy ? 200 : 503,
-        headers: {
-          'Cache-Control': 'no-cache, no-store, must-revalidate',
-          'Content-Type': 'application/json',
-        }
-      }
-    );
-  } catch (error) {
-    return NextResponse.json(
-      {
-        status: 'unhealthy',
+        status: isHealthy ? 'healthy' : 'unhealthy',
         timestamp: new Date().toISOString(),
-        error: 'Health check failed'
+        uptime: process.uptime(),
+        environment: process.env.NODE_ENV || 'development',
+        checks,
       },
-      { 
-        status: 503,
-        headers: {
-          'Cache-Control': 'no-cache, no-store, must-revalidate',
-          'Content-Type': 'application/json',
-        }
-      }
+      { status: isHealthy ? 200 : 503, headers: NO_STORE_HEADERS }
+    );
+  } catch {
+    return NextResponse.json(
+      { status: 'unhealthy', timestamp: new Date().toISOString(), error: 'Health check failed' },
+      { status: 503, headers: NO_STORE_HEADERS }
     );
   }
 }
 
-/**
- * Get memory usage information
- */
 function getMemoryUsage() {
   try {
     const memUsage = process.memoryUsage();
-    const totalMemMB = Math.round(memUsage.rss / 1024 / 1024);
+    const totalMemoryMB = Math.round(memUsage.rss / 1024 / 1024);
     const heapUsedMB = Math.round(memUsage.heapUsed / 1024 / 1024);
     const heapTotalMB = Math.round(memUsage.heapTotal / 1024 / 1024);
-    
+
     return {
-      status: 'ok',
-      totalMemoryMB: totalMemMB,
-      heapUsedMB: heapUsedMB,
-      heapTotalMB: heapTotalMB,
-      memoryUsagePercent: Math.round((heapUsedMB / heapTotalMB) * 100)
+      status: 'ok' as const,
+      totalMemoryMB,
+      heapUsedMB,
+      heapTotalMB,
+      memoryUsagePercent: heapTotalMB > 0 ? Math.round((heapUsedMB / heapTotalMB) * 100) : 0,
     };
-  } catch (error) {
-    return {
-      status: 'error',
-      message: 'Failed to get memory usage'
-    };
+  } catch {
+    return { status: 'error' as const, message: 'Failed to get memory usage' };
   }
 }
 
-/**
- * Check database connection
- */
-async function checkDatabaseConnection() {
-  try {
-    if (!process.env.DATABASE_URL) {
-      return {
-        status: 'warning',
-        message: 'Database not configured'
-      };
-    }
-    
-    // SECURITY: Don't expose actual database URL or connection details
-    return {
-      status: 'ok',
-      message: 'Database configured'
-    };
-  } catch (error) {
-    return {
-      status: 'error',
-      message: 'Database check failed'
-    };
+function checkDatabaseConnection() {
+  if (!process.env.DATABASE_URL) {
+    return { status: 'warning' as const, message: 'Database not configured' };
   }
+  return { status: 'ok' as const, message: 'Database configured' };
 }
 
-/**
- * Check if required services are available
- */
 function checkServicesAvailability() {
-  try {
-    // SECURITY: Only check presence, don't expose actual keys or values
-    const services = {
-      database: !!process.env.DATABASE_URL,
-      firebase: !!process.env.FIREBASE_PROJECT_ID,
-      sideshift: !!process.env.SIDESHIFT_API_KEY,
-    };
-    
-    const allAvailable = Object.values(services).every(available => available);
-    
-    return {
-      status: allAvailable ? 'ok' : 'warning',
-      message: allAvailable ? 'All services configured' : 'Some services not configured',
-      available: services
-    };
-  } catch (error) {
-    return {
-      status: 'error',
-      message: 'Failed to check services'
-    };
-  }
-}
+  const services = {
+    database: Boolean(process.env.DATABASE_URL),
+    firebase: Boolean(process.env.FIREBASE_PROJECT_ID),
+    sideshift: Boolean(process.env.SIDESHIFT_API_KEY),
+  };
+  const allAvailable = Object.values(services).every(Boolean);
 
-// SECURITY: Remove CORS wildcard, no OPTIONS handler needed
-// Health endpoint should not be called cross-origin
+  return {
+    status: allAvailable ? ('ok' as const) : ('warning' as const),
+    message: allAvailable ? 'All services configured' : 'Some services not configured',
+    available: services,
+  };
+}

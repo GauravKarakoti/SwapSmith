@@ -9,11 +9,12 @@ import {
 } from '../../../shared/utils/validation';
 import logger from '../services/logger';
 
+const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 export function validateRequest(schema: ZodSchema) {
   return (req: Request, res: Response, next: NextFunction) => {
     try {
       const validationResult = safeParse(schema, req.body);
-
       if (!validationResult.success) {
         return res.status(400).json({
           success: false,
@@ -21,15 +22,11 @@ export function validateRequest(schema: ZodSchema) {
           details: validationResult.errors,
         });
       }
-
       (req as any).validatedBody = validationResult.data;
       return next();
     } catch (error) {
       logger.error('Validation middleware error:', error);
-      return res.status(500).json({
-        success: false,
-        error: 'Internal validation error',
-      });
+      return res.status(500).json({ success: false, error: 'Internal validation error' });
     }
   };
 }
@@ -50,29 +47,19 @@ export function sanitizeRequestBody(req: Request, res: Response, next: NextFunct
     return next();
   } catch (error) {
     logger.error('Input sanitization error:', error);
-    return res.status(400).json({
-      success: false,
-      error: 'Invalid input format',
-    });
+    return res.status(400).json({ success: false, error: 'Invalid input format' });
   }
 }
 
 function sanitizeObjectStrings(obj: unknown): unknown {
-  if (typeof obj === 'string') {
-    return sanitizeInput(obj);
-  }
-
-  if (Array.isArray(obj)) {
-    return obj.map((item) => sanitizeObjectStrings(item));
-  }
+  if (typeof obj === 'string') return sanitizeInput(obj);
+  if (Array.isArray(obj)) return obj.map((item) => sanitizeObjectStrings(item));
 
   if (obj !== null && typeof obj === 'object') {
     const record = obj as Record<string, unknown>;
     const sanitized: Record<string, unknown> = {};
     for (const key of Object.keys(record)) {
-      if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
-        continue;
-      }
+      if (DANGEROUS_KEYS.has(key)) continue;
       sanitized[key] = sanitizeObjectStrings(record[key]);
     }
     return sanitized;
@@ -83,27 +70,19 @@ function sanitizeObjectStrings(obj: unknown): unknown {
 
 export function enforceInputLimits(req: Request, res: Response, next: NextFunction) {
   try {
-    const contentLength = parseInt(req.get('content-length') || '0', 10);
-
+    const contentLength = Number.parseInt(req.get('content-length') || '0', 10);
     if (Number.isFinite(contentLength) && contentLength > VALIDATION_LIMITS.INPUT_MAX * 10) {
-      return res.status(413).json({
-        success: false,
-        error: 'Payload too large',
-      });
+      return res.status(413).json({ success: false, error: 'Payload too large' });
     }
-
     return next();
   } catch (error) {
     logger.error('Input limit enforcement error:', error);
-    return res.status(400).json({
-      success: false,
-      error: 'Invalid request',
-    });
+    return res.status(400).json({ success: false, error: 'Invalid request' });
   }
 }
 
 export function rateLimit(maxRequests: number, windowMs: number) {
-  const requests: Map<string, number[]> = new Map();
+  const requests = new Map<string, number[]>();
 
   return (req: Request, res: Response, next: NextFunction) => {
     const clientId = req.ip || req.socket.remoteAddress || 'unknown';
@@ -129,11 +108,8 @@ export function rateLimit(maxRequests: number, windowMs: number) {
     if (requests.size > 1000) {
       for (const [key, timestamps] of requests.entries()) {
         const active = timestamps.filter((t) => t > windowStart);
-        if (active.length === 0) {
-          requests.delete(key);
-        } else {
-          requests.set(key, active);
-        }
+        if (active.length === 0) requests.delete(key);
+        else requests.set(key, active);
       }
     }
 
@@ -144,94 +120,54 @@ export function rateLimit(maxRequests: number, windowMs: number) {
 export function validateLLMInput(req: Request, res: Response, next: NextFunction) {
   try {
     const userInput = req.body?.userInput;
-
-    if (!userInput || typeof userInput !== 'string') {
-      return res.status(400).json({
-        success: false,
-        error: 'userInput is required and must be a string',
-      });
+    if (typeof userInput !== 'string' || userInput.trim().length === 0) {
+      return res.status(400).json({ success: false, error: 'userInput is required and must be a non-empty string' });
     }
-
-    if (userInput.trim().length === 0) {
-      return res.status(400).json({
-        success: false,
-        error: 'userInput cannot be empty',
-      });
-    }
-
     if (userInput.length > VALIDATION_LIMITS.COMMAND_MAX) {
       return res.status(400).json({
         success: false,
         error: `userInput exceeds maximum length of ${VALIDATION_LIMITS.COMMAND_MAX}`,
       });
     }
-
     if (hasSuspiciousPatterns(userInput)) {
-      logger.warn('Suspicious input pattern detected', { userInput: userInput.substring(0, 100) });
-      return res.status(400).json({
-        success: false,
-        error: 'Invalid input format',
-      });
+      logger.warn('Suspicious input pattern detected', { userInput: userInput.slice(0, 100) });
+      return res.status(400).json({ success: false, error: 'Invalid input format' });
     }
-
     return next();
   } catch (error) {
     logger.error('LLM input validation error:', error);
-    return res.status(500).json({
-      success: false,
-      error: 'Internal validation error',
-    });
+    return res.status(500).json({ success: false, error: 'Internal validation error' });
   }
 }
 
 function hasSuspiciousPatterns(input: string): boolean {
   if (
     /((system|admin|root|sudo)\s*:)/i.test(input) ||
-    /ignore.*instruction/i.test(input) ||
-    /forget.*instruction/i.test(input) ||
-    /override.*instruction/i.test(input) ||
+    /(?:ignore|forget|override).*instruction/i.test(input) ||
     /you are now.*:/i.test(input)
   ) {
     return true;
   }
-
   const specialCharCount = (input.match(/[!@#$%^&*()_+=[\]{};:'",.<>?/\\|`~-]/g) || []).length;
-  if (specialCharCount > input.length / 2) {
-    return true;
-  }
-
+  if (specialCharCount > input.length / 2) return true;
   const whitespaceCount = (input.match(/\s/g) || []).length;
-  if (whitespaceCount > input.length / 2) {
-    return true;
-  }
-
-  if (/(.)\1{100,}/.test(input)) {
-    return true;
-  }
-
-  return false;
+  if (whitespaceCount > input.length / 2) return true;
+  return /(.)\1{100,}/.test(input);
 }
 
 export function validateConversationSize(req: Request, res: Response, next: NextFunction) {
   try {
     const messageHistory = req.body?.messageHistory;
-
-    if (messageHistory && Array.isArray(messageHistory)) {
-      if (messageHistory.length > VALIDATION_LIMITS.HISTORY_SIZE_MAX) {
-        return res.status(400).json({
-          success: false,
-          error: `Message history exceeds maximum size of ${VALIDATION_LIMITS.HISTORY_SIZE_MAX}`,
-        });
-      }
+    if (Array.isArray(messageHistory) && messageHistory.length > VALIDATION_LIMITS.HISTORY_SIZE_MAX) {
+      return res.status(400).json({
+        success: false,
+        error: `Message history exceeds maximum size of ${VALIDATION_LIMITS.HISTORY_SIZE_MAX}`,
+      });
     }
-
     return next();
   } catch (error) {
     logger.error('Conversation size validation error:', error);
-    return res.status(400).json({
-      success: false,
-      error: 'Invalid message history format',
-    });
+    return res.status(400).json({ success: false, error: 'Invalid message history format' });
   }
 }
 
@@ -246,11 +182,7 @@ export function validateParseCommand() {
 }
 
 export function validateSaveChat() {
-  return [
-    enforceInputLimits,
-    sanitizeRequestBody,
-    validateSaveChatHistory(),
-  ];
+  return [enforceInputLimits, sanitizeRequestBody, validateSaveChatHistory()];
 }
 
 export { sanitizeInput } from '../../../shared/utils/validation';

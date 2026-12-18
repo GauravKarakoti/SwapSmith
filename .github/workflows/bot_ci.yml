@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - "bot/**"
+      - "shared/**"
   workflow_dispatch:
 
 jobs:
@@ -32,7 +33,7 @@ jobs:
       - name: Build & Push Docker Image
         uses: docker/build-push-action@v5
         with:
-          context: ./bot
+          context: .
           file: ./bot/Dockerfile
           push: true
           tags: |

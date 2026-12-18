@@ -89,11 +89,17 @@ export function registerProcessHandlers(onShutdown: (signal: string) => Promise<
 
   process.on('uncaughtException', (error) => {
     logger.error('[Process] Uncaught exception:', error);
+    if (shutdownManager.isShutdown()) {
+      process.exit(1);
+    }
     onShutdown('uncaughtException').finally(() => process.exit(1));
   });
 
   process.on('unhandledRejection', (reason, promise) => {
     logger.error('[Process] Unhandled promise rejection:', { reason, promise });
+    if (shutdownManager.isShutdown()) {
+      process.exit(1);
+    }
     onShutdown('unhandledRejection').finally(() => process.exit(1));
   });
 

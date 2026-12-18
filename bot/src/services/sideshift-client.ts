@@ -19,24 +19,19 @@ export class RateLimitError extends Error {
     super(`SideShift API rate limit exceeded. Retry after ${retryAfter} seconds.`);
     this.name = 'RateLimitError';
     this.retryAfter = retryAfter;
-    if (Error.captureStackTrace) {
-      Error.captureStackTrace(this, RateLimitError);
-    }
+    Error.captureStackTrace?.(this, RateLimitError);
   }
 }
 
 function parseRetryAfter(retryAfterHeader: string | undefined): number {
   if (!retryAfterHeader) return 60;
-
   const seconds = Number.parseInt(retryAfterHeader, 10);
   if (Number.isFinite(seconds) && seconds > 0) return seconds;
-
   const retryDate = new Date(retryAfterHeader);
   if (!Number.isNaN(retryDate.getTime())) {
     const diffSeconds = Math.ceil((retryDate.getTime() - Date.now()) / 1000);
     return diffSeconds > 0 ? diffSeconds : 60;
   }
-
   return 60;
 }
 
@@ -145,16 +140,8 @@ export interface SideShiftCoin {
   settleOffline: string[] | boolean;
 }
 
-const TokenDetailSchema = z.object({
-  contractAddress: z.string(),
-  decimals: z.number(),
-});
-
-const SideShiftErrorSchema = z.object({
-  code: z.string(),
-  message: z.string(),
-});
-
+const SideShiftErrorSchema = z.object({ code: z.string(), message: z.string() });
+const TokenDetailSchema = z.object({ contractAddress: z.string(), decimals: z.number() });
 const SideShiftCoinSchema = z.object({
   networks: z.array(z.string()),
   coin: z.string(),
@@ -168,7 +155,6 @@ const SideShiftCoinSchema = z.object({
   depositOffline: z.union([z.array(z.string()), z.boolean()]),
   settleOffline: z.union([z.array(z.string()), z.boolean()]),
 });
-
 const SideShiftPairSchema = z.object({
   depositCoin: z.string(),
   settleCoin: z.string(),
@@ -179,21 +165,12 @@ const SideShiftPairSchema = z.object({
   rate: z.string(),
   hasMemo: z.boolean(),
 });
-
-const SideShiftOrderDepositAddressSchema = z.union([
-  z.string(),
-  z.object({
-    address: z.string(),
-    memo: z.string(),
-  }),
-]);
-
 const SideShiftOrderSchema = z.object({
   id: z.string(),
   createdAt: z.string(),
   depositCoin: z.string(),
   depositNetwork: z.string(),
-  depositAddress: SideShiftOrderDepositAddressSchema,
+  depositAddress: z.union([z.string(), z.object({ address: z.string(), memo: z.string() })]),
   depositAmount: z.string(),
   settleCoin: z.string(),
   settleNetwork: z.string(),
@@ -203,20 +180,10 @@ const SideShiftOrderSchema = z.object({
   expiresAt: z.string().optional(),
   status: z.string().optional(),
 });
-
 const SideShiftFlexibleAddressSchema = z
-  .union([
-    z.string(),
-    z
-      .object({
-        address: z.string().nullable().optional(),
-        memo: z.string().nullable().optional(),
-      })
-      .passthrough(),
-  ])
+  .union([z.string(), z.object({ address: z.string().nullable().optional(), memo: z.string().nullable().optional() }).passthrough()])
   .nullable()
   .optional();
-
 const SideShiftOrderStatusSchema = z
   .object({
     id: z.string(),
@@ -243,46 +210,30 @@ function buildHeaders(userIP?: string, includeJson = false): Record<string, stri
     headers['Content-Type'] = 'application/json';
     headers['Accept'] = 'application/json';
   }
-  if (API_KEY) {
-    headers['x-sideshift-secret'] = API_KEY;
-  }
+  if (API_KEY) headers['x-sideshift-secret'] = API_KEY;
   const ip = userIP || DEFAULT_USER_IP;
-  if (ip) {
-    headers['x-user-ip'] = ip;
-  }
+  if (ip) headers['x-user-ip'] = ip;
   return headers;
 }
 
 function extractErrorMessage(error: unknown, fallback: string): string {
-  const err = error as {
-    response?: { data?: { error?: string | { message?: string }; message?: string } };
-    message?: string;
-  };
-  if (typeof err?.response?.data?.error === 'object' && err.response.data.error?.message) {
-    return err.response.data.error.message;
+  if (axios.isAxiosError(error)) {
+    const data = error.response?.data as { error?: string | { message?: string }; message?: string } | undefined;
+    if (typeof data?.error === 'object' && data.error?.message) return data.error.message;
+    if (typeof data?.error === 'string') return data.error;
+    if (typeof data?.message === 'string') return data.message;
   }
-  if (typeof err?.response?.data?.error === 'string') {
-    return err.response.data.error;
-  }
-  if (typeof err?.response?.data?.message === 'string') {
-    return err.response.data.message;
-  }
-  if (typeof err?.message === 'string' && err.message.trim()) {
-    return err.message;
-  }
+  if (error instanceof Error && error.message.trim()) return error.message;
   return fallback;
 }
 
 function validateResponse<T>(schema: z.ZodSchema<T>, data: unknown, context: string): T {
-  if (data === null || data === undefined) {
-    throw new Error(`SideShift API response validation failed for ${context}: received null or undefined response`);
-  }
-  const result = schema.safeParse(data);
-  if (!result.success) {
-    const issues = result.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`).join('; ');
+  const parsed = schema.safeParse(data);
+  if (!parsed.success) {
+    const issues = parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ');
     throw new Error(`SideShift API response validation failed for ${context}: ${issues}`);
   }
-  return result.data;
+  return parsed.data;
 }
 
 export async function getCoins(userIP?: string): Promise<SideShiftCoin[]> {
@@ -317,6 +268,9 @@ export async function createQuote(
   amount: number,
   userIP?: string
 ): Promise<SideShiftQuote> {
+  if (!Number.isFinite(amount) || amount <= 0) {
+    throw new Error('Invalid quote amount');
+  }
   try {
     const payload: Record<string, string> = {
       depositCoin: fromAsset,
@@ -325,21 +279,17 @@ export async function createQuote(
       settleNetwork: toNetwork,
       depositAmount: amount.toString(),
     };
-    if (AFFILIATE_ID) {
-      payload.affiliateId = AFFILIATE_ID;
-    }
+    if (AFFILIATE_ID) payload.affiliateId = AFFILIATE_ID;
 
     const response = await axios.post(getApiEndpoint('QUOTES'), payload, {
       headers: buildHeaders(userIP, true),
       timeout: API_TIMEOUT,
     });
-
-    const validated = validateResponse(SideShiftQuoteSchema, response?.data, 'createQuote');
-    if ((validated as { error?: { message?: string } }).error) {
-      throw new Error(`SideShift quote error: ${(validated as { error: { message: string } }).error.message}`);
+    const validated = validateResponse(SideShiftQuoteSchema, response?.data, 'createQuote') as SideShiftQuote;
+    if (validated.error) {
+      throw new Error(`SideShift quote error: ${validated.error.message}`);
     }
-
-    return validated as unknown as SideShiftQuote;
+    return validated;
   } catch (error) {
     throw new Error(extractErrorMessage(error, `Failed to create quote for ${fromAsset} to ${toAsset}`));
   }
@@ -352,20 +302,13 @@ export async function createOrder(
   userIP?: string
 ): Promise<SideShiftOrder> {
   try {
-    const payload: Record<string, string> = {
-      quoteId,
-      settleAddress,
-      refundAddress,
-    };
-    if (AFFILIATE_ID) {
-      payload.affiliateId = AFFILIATE_ID;
-    }
+    const payload: Record<string, string> = { quoteId, settleAddress, refundAddress };
+    if (AFFILIATE_ID) payload.affiliateId = AFFILIATE_ID;
 
     const response = await axios.post(getApiEndpoint('ORDERS'), payload, {
       headers: buildHeaders(userIP, true),
       timeout: API_TIMEOUT,
     });
-
     return validateResponse(SideShiftOrderSchema, response?.data, 'createOrder');
   } catch (error) {
     throw new Error(extractErrorMessage(error, 'Failed to create order'));
@@ -376,26 +319,16 @@ export async function getOrderStatus(orderId: string, userIP?: string): Promise<
   try {
     const response = await axios.get(
       `${SIDESHIFT_CONFIG.BASE_URL}/${SIDESHIFT_CONFIG.ENDPOINTS.SHIFTS}/${encodeURIComponent(orderId)}`,
-      {
-        headers: buildHeaders(userIP, false),
-        timeout: API_TIMEOUT,
-      }
+      { headers: buildHeaders(userIP, false), timeout: API_TIMEOUT }
     );
     return validateResponse(SideShiftOrderStatusSchema, response?.data, 'getOrderStatus');
   } catch (error) {
     if (axios.isAxiosError(error) && error.response?.status === 429) {
-      const rawRetryAfter = error.response.headers?.['retry-after'];
-      const retryAfterHeader = Array.isArray(rawRetryAfter)
-        ? rawRetryAfter[0]
-        : rawRetryAfter != null
-          ? String(rawRetryAfter)
-          : undefined;
-      throw new RateLimitError(parseRetryAfter(retryAfterHeader));
+      const raw = error.response.headers?.['retry-after'];
+      const header = Array.isArray(raw) ? raw[0] : raw != null ? String(raw) : undefined;
+      throw new RateLimitError(parseRetryAfter(header));
     }
-    if (error instanceof Error) {
-      throw new Error(extractErrorMessage(error, `Failed to get order status for ${orderId}`));
-    }
-    throw new Error(`Failed to get order status for ${orderId}`);
+    throw new Error(extractErrorMessage(error, `Failed to get order status for ${orderId}`));
   }
 }
 
@@ -416,19 +349,15 @@ export async function createCheckout(
       cancelUrl: SIDESHIFT_CONFIG.CANCEL_URL,
       ...(AFFILIATE_ID ? { affiliateId: AFFILIATE_ID } : {}),
     };
-
     const response = await axios.post(getApiEndpoint('CHECKOUT'), payload, {
       headers: buildHeaders(userIP, true),
       timeout: API_TIMEOUT,
     });
-
-    const validated = validateResponse(SideShiftCheckoutResponseSchema, response?.data, 'createCheckout');
-    const maybeError = validated as unknown as { error?: { message?: string } };
-    if (maybeError.error) {
-      throw new Error(`SideShift checkout error: ${maybeError.error.message}`);
+    const validated = validateResponse(SideShiftCheckoutResponseSchema, response?.data, 'createCheckout') as SideShiftCheckoutResponse;
+    if (validated.error) {
+      throw new Error(`SideShift checkout error: ${validated.error.message}`);
     }
-
-    return validated as unknown as SideShiftCheckoutResponse;
+    return validated;
   } catch (error) {
     throw new Error(extractErrorMessage(error, 'Failed to create checkout'));
   }

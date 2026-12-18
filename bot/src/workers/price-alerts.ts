@@ -1,11 +1,12 @@
 import { Telegraf } from 'telegraf';
 import axios from 'axios';
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import { db, priceAlerts, type PriceAlert, type User } from '../services/database';
 import logger from '../services/logger';
 import { batchLoadUsersByIds } from '../utils/dataLoader';
 
-const CHECK_INTERVAL_MS = parseInt(process.env.PRICE_ALERT_CHECK_INTERVAL_MS ?? '60000', 10);
+const parsedInterval = parseInt(process.env.PRICE_ALERT_CHECK_INTERVAL_MS ?? '60000', 10);
+const CHECK_INTERVAL_MS = Number.isFinite(parsedInterval) && parsedInterval > 0 ? parsedInterval : 60000;
 
 const ASSET_ID_MAP: Record<string, string> = {
   BTC: 'bitcoin',
@@ -38,7 +39,7 @@ const ASSET_ID_MAP: Record<string, string> = {
 
 export class PriceAlertWorker {
   private intervalId: NodeJS.Timeout | null = null;
-  private isRunning: boolean = false;
+  private isRunning = false;
   private bot: Telegraf | null = null;
 
   public async start(bot: Telegraf) {
@@ -138,10 +139,7 @@ export class PriceAlertWorker {
 
     try {
       const response = await axios.get('https://api.coingecko.com/api/v3/simple/price', {
-        params: {
-          ids: idsToFetch.join(','),
-          vs_currencies: 'usd',
-        },
+        params: { ids: idsToFetch.join(','), vs_currencies: 'usd' },
         timeout: 10000,
       });
 
@@ -156,8 +154,7 @@ export class PriceAlertWorker {
       if (axios.isAxiosError(error) && error.response?.status === 429) {
         logger.warn('⏳ CoinGecko rate limit hit, skipping this check cycle.');
       } else {
-        const message = error instanceof Error ? error.message : String(error);
-        logger.error('❌ Failed to fetch prices from CoinGecko:', message);
+        logger.error('❌ Failed to fetch prices from CoinGecko:', error instanceof Error ? error.message : String(error));
       }
     }
 
@@ -165,33 +162,28 @@ export class PriceAlertWorker {
   }
 
   private isConditionMet(condition: string, currentPrice: number, targetPrice: number): boolean {
-    if (condition === 'gt') {
-      return currentPrice > targetPrice;
-    }
-    if (condition === 'lt') {
-      return currentPrice < targetPrice;
-    }
+    if (condition === 'gt') return currentPrice > targetPrice;
+    if (condition === 'lt') return currentPrice < targetPrice;
     return false;
   }
 
-  private async triggerAlert(
-    alert: PriceAlert,
-    currentPrice: number,
-    user?: User
-  ) {
+  private async triggerAlert(alert: PriceAlert, currentPrice: number, user?: User) {
     const targetPrice = parseFloat(alert.targetPrice.toString());
     const conditionText = alert.condition === 'gt' ? 'above' : 'below';
 
-    logger.info(`⚡ Alert triggered for ${alert.coin}: Price is $${currentPrice}, target was ${conditionText} $${targetPrice}`);
-
     try {
-      await db
+      // Atomic conditional update so concurrent ticks never send duplicate alerts
+      const updated = await db
         .update(priceAlerts)
-        .set({
-          isActive: false,
-          triggeredAt: new Date(),
-        })
-        .where(eq(priceAlerts.id, alert.id));
+        .set({ isActive: false, triggeredAt: new Date() })
+        .where(and(eq(priceAlerts.id, alert.id), eq(priceAlerts.isActive, true)))
+        .returning();
+
+      if (updated.length === 0) {
+        return;
+      }
+
+      logger.info(`⚡ Alert triggered for ${alert.coin}: Price is $${currentPrice}, target was ${conditionText} $${targetPrice}`);
 
       const telegramId = alert.telegramId || user?.telegramId;
 

@@ -1,4 +1,4 @@
-import Groq from "groq-sdk";
+import Groq from 'groq-sdk';
 import fs from 'fs';
 import logger, { handleError } from './logger';
 import { loadSecret } from '@shared/utils/secrets-loader';
@@ -7,49 +7,24 @@ import type { ParsedCommand } from '../types/ParsedCommand';
 import type { ConversationMessage, GroqMessage } from '../types/Message';
 import { analyzeCommand, generateContextualHelp } from './contextual-help';
 
+const GROQ_MODEL = process.env['GROQ_MODEL'] || 'llama-3.3-70b-versatile';
+
 function getGroqClient(): Groq {
   const apiKey = loadSecret('groq_api_key', 'GROQ_API_KEY');
   return new Groq({ apiKey });
 }
 
 const SYSTEM_PROMPT = `
-You are SwapSmith, a highly deterministic DeFi AI agent. Parse natural language into strictly valid JSON.
-Do not include conversational filler, markdown formatting, or explanations. 
+You are SwapSmith, a deterministic DeFi AI agent. Parse natural language into strictly valid JSON.
+No markdown fences or prose.
 
 SUPPORTED INTENTS: "swap", "portfolio", "checkout", "yield_scout", "yield_deposit", "yield_migrate", "dca", "limit_order", "swap_and_stake", "stake", "bridge", "unknown".
 
 RULES:
-1. PRECISION: If ambiguous, set low confidence and requiresConfirmation: true.
-2. CONDITIONS: If "when", "if", "above", "below" are used, map to "conditions" object.
-3. STAKING AUTO-MAPPING: ETH->stETH (lido), SOL->mSOL (marinade), MATIC->stMATIC (lido). Default protocol is "lido".
-4. CROSS-CHAIN: If the user mentions distinct source and destination networks (e.g., "Arbitrum to Optimism"), map them to fromNetwork and toNetwork.
-5. ADDRESS RESOLUTION: Addresses ending in .eth, .lens, or starting with 0x mapped to "settleAddress".
-
-RESPONSE SCHEMA:
-{
-  "success": boolean,
-  "intent": "string",
-  "fromAsset": "string | null",
-  "fromNetwork": "string | null",
-  "toAsset": "string | null",
-  "toNetwork": "string | null",
-  "amount": "number | null",
-  "amountType": "exact | percentage | all | null",
-  "conditions": {
-    "type": "price_above | price_below | balance_threshold | time_based",
-    "asset": "string",
-    "value": "number",
-    "operator": "gt | lt | gte | lte | eq"
-  } | null,
-  "portfolio": [{"toAsset": "string", "percentage": "number", "network": "string"}] | null,
-  "frequency": "daily | weekly | monthly | null",
-  "settleAddress": "string | null",
-  "stakeProtocol": "string | null",
-  "confidence": "number (0-100)",
-  "validationErrors": ["string array of missing required info"],
-  "parsedMessage": "string (human readable interpretation)",
-  "requiresConfirmation": boolean
-}
+1. If ambiguous, set low confidence and requiresConfirmation: true.
+2. Map conditions ("when", "if", "above", "below") to conditions.
+3. Map cross-chain source/destination chains to fromNetwork and toNetwork.
+4. Map .eth, .lens, or 0x addresses to settleAddress.
 `;
 
 export async function parseWithLLM(
@@ -58,35 +33,34 @@ export async function parseWithLLM(
   inputType: 'text' | 'voice' = 'text'
 ): Promise<ParsedCommand> {
   const { valid, sanitized, errors } = validateAndSanitizeLLMInput(userInput);
-  
   if (!valid) {
     return buildFallbackCommand(userInput, errors);
   }
 
-  let prompt = SYSTEM_PROMPT;
-  if (inputType === 'voice') {
-    prompt += `\nVOICE MODE ACTIVE: Be lenient with phonetic typos. Write 'parsedMessage' as if spoken aloud.`;
-  }
+  const systemContent =
+    inputType === 'voice'
+      ? `${SYSTEM_PROMPT}\nVOICE MODE ACTIVE: Be lenient with phonetic typos.`
+      : SYSTEM_PROMPT;
 
   try {
     const messages: GroqMessage[] = [
-      { role: "system", content: prompt },
+      { role: 'system', content: systemContent },
       ...conversationHistory,
-      { role: "user", content: sanitizeLLMPrompt(sanitized) }
+      { role: 'user', content: sanitizeLLMPrompt(sanitized) },
     ];
 
     const completion = await getGroqClient().chat.completions.create({
       messages,
-      model: "mixtral-8x7b-32768", // Fast deterministic parsing
-      response_format: { type: "json_object" },
+      model: GROQ_MODEL,
+      response_format: { type: 'json_object' },
       temperature: 0.1,
     });
 
     const parsed = JSON.parse(completion.choices[0]?.message.content || '{}');
     return validateParsedCommand(parsed, userInput, inputType);
   } catch (error) {
-    logger.error("Groq Parsing Error:", error);
-    return buildFallbackCommand(userInput, ["AI parsing failed"]);
+    logger.error('Groq Parsing Error:', error);
+    return buildFallbackCommand(userInput, ['AI parsing failed']);
   }
 }
 
@@ -94,8 +68,8 @@ export async function transcribeAudio(mp3FilePath: string): Promise<string> {
   try {
     const transcription = await getGroqClient().audio.transcriptions.create({
       file: fs.createReadStream(mp3FilePath),
-      model: "whisper-large-v3",
-      response_format: "json",
+      model: 'whisper-large-v3',
+      response_format: 'json',
     });
     return transcription.text;
   } catch (error) {
@@ -104,14 +78,18 @@ export async function transcribeAudio(mp3FilePath: string): Promise<string> {
   }
 }
 
-function validateParsedCommand(parsed: Partial<ParsedCommand>, userInput: string, inputType: 'text' | 'voice'): ParsedCommand {
-  const errors: string[] = parsed.validationErrors || [];
-  if (!parsed.intent) errors.push("Could not determine intent.");
+function validateParsedCommand(
+  parsed: Partial<ParsedCommand>,
+  userInput: string,
+  inputType: 'text' | 'voice'
+): ParsedCommand {
+  const errors = [...(parsed.validationErrors || [])];
+  if (!parsed.intent) errors.push('Could not determine intent.');
 
   const success = parsed.success !== false && errors.length === 0;
-  const confidence = errors.length > 0 ? Math.max(0, (parsed.confidence || 0) - 30) : (parsed.confidence || 100);
+  const confidence = errors.length > 0 ? Math.max(0, (parsed.confidence || 0) - 30) : parsed.confidence || 100;
 
-  const result: ParsedCommand = {
+  const result = {
     ...parsed,
     success,
     intent: parsed.intent || 'unknown',
@@ -119,7 +97,7 @@ function validateParsedCommand(parsed: Partial<ParsedCommand>, userInput: string
     validationErrors: errors,
     parsedMessage: parsed.parsedMessage || '',
     requiresConfirmation: parsed.requiresConfirmation || false,
-    originalInput: userInput
+    originalInput: userInput,
   } as ParsedCommand;
 
   if (errors.length > 0) {
@@ -136,7 +114,12 @@ function validateParsedCommand(parsed: Partial<ParsedCommand>, userInput: string
 
 function buildFallbackCommand(userInput: string, errors: string[]): ParsedCommand {
   return {
-    success: false, intent: 'unknown', confidence: 0, validationErrors: errors,
-    parsedMessage: 'Invalid or unparsable input', requiresConfirmation: false, originalInput: userInput
+    success: false,
+    intent: 'unknown',
+    confidence: 0,
+    validationErrors: errors,
+    parsedMessage: 'Invalid or unparsable input',
+    requiresConfirmation: false,
+    originalInput: userInput,
   } as ParsedCommand;
 }

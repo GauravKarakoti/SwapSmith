@@ -1,95 +1,66 @@
 import { getCoins } from './sideshift-client';
 import logger from './logger';
 
-
 interface TokenInfo {
   address: string;
   decimals: number;
 }
 
 class TokenResolver {
-  private cache: Map<string, TokenInfo> = new Map();
-  private lastFetch: number = 0;
-  private readonly CACHE_DURATION = 3600000; // 1 hour in milliseconds
+  private cache = new Map<string, TokenInfo>();
+  private lastFetch = 0;
+  private inflightRefresh: Promise<void> | null = null;
+  private readonly CACHE_DURATION = 3600_000;
 
-  /**
-   * Get token contract address and decimals for a given asset and network
-   * @param asset - Token symbol (e.g., 'USDC', 'AVAX')
-   * @param network - Network name (e.g., 'ethereum', 'avalanche')
-   * @returns TokenInfo with address and decimals, or null if not found or native token
-   */
   async getTokenInfo(asset: string, network: string): Promise<TokenInfo | null> {
     await this.ensureCacheLoaded();
-
-    const cacheKey = `${asset.toUpperCase()}-${network.toLowerCase()}`;
-    return this.cache.get(cacheKey) || null;
+    return this.cache.get(`${asset.toUpperCase()}-${network.toLowerCase()}`) || null;
   }
 
-  /**
-   * Check if a token is a native token (doesn't need contract address)
-   * @param asset - Token symbol
-   * @param network - Network name
-   * @returns true if it's a native token
-   */
   async isNativeToken(asset: string, network: string): Promise<boolean> {
     await this.ensureCacheLoaded();
-    
-    const cacheKey = `${asset.toUpperCase()}-${network.toLowerCase()}`;
-    // If not in cache, it's likely a native token
-    return !this.cache.has(cacheKey);
+    return !this.cache.has(`${asset.toUpperCase()}-${network.toLowerCase()}`);
   }
 
-  /**
-   * Ensure the cache is loaded and fresh
-   */
   private async ensureCacheLoaded(): Promise<void> {
     const now = Date.now();
-    
-    // Refresh cache if it's empty or expired
     if (this.cache.size === 0 || now - this.lastFetch > this.CACHE_DURATION) {
-      await this.refreshCache();
+      if (!this.inflightRefresh) {
+        this.inflightRefresh = this.refreshCache().finally(() => {
+          this.inflightRefresh = null;
+        });
+      }
+      await this.inflightRefresh;
     }
   }
 
-  /**
-   * Refresh the token cache from SideShift API
-   */
   private async refreshCache(): Promise<void> {
     try {
       const coins = await getCoins();
-      this.cache.clear();
+      const nextCache = new Map<string, TokenInfo>();
 
       for (const coin of coins) {
-        if (coin.tokenDetails) {
-          // tokenDetails is an object with network names as keys
-          for (const [network, details] of Object.entries(coin.tokenDetails)) {
-            const cacheKey = `${coin.coin.toUpperCase()}-${network.toLowerCase()}`;
-            this.cache.set(cacheKey, {
-              address: details.contractAddress,
-              decimals: details.decimals
-            });
-          }
+        if (!coin.tokenDetails) continue;
+        for (const [network, details] of Object.entries(coin.tokenDetails)) {
+          nextCache.set(`${coin.coin.toUpperCase()}-${network.toLowerCase()}`, {
+            address: details.contractAddress,
+            decimals: details.decimals,
+          });
         }
-        // Native tokens (like ETH, BTC, AVAX on their main chains) won't have tokenDetails
       }
 
+      this.cache = nextCache;
       this.lastFetch = Date.now();
       logger.info(`✅ Token cache refreshed: ${this.cache.size} tokens loaded`);
     } catch (error) {
       logger.error('Failed to refresh token cache:', error);
-
-      // Keep using old cache if refresh fails
     }
   }
 
-  /**
-   * Clear the cache (useful for testing)
-   */
   clearCache(): void {
     this.cache.clear();
     this.lastFetch = 0;
   }
 }
 
-// Export singleton instance
 export const tokenResolver = new TokenResolver();
