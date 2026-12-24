@@ -23,7 +23,9 @@ import { createBotRateLimitMiddleware, getRateLimitConfigFromEnv } from './utils
 dotenv.config();
 
 const formatYieldPools = (pools: YieldPool[]) =>
-  pools.map((p) => `• ${p.project} (${p.chain}): ${p.apy.toFixed(2)}% APR`).join('\n');
+  pools.length === 0
+    ? 'Live rates are unavailable right now. Please try again later.'
+    : pools.map((p) => `• ${p.project} (${p.chain}): ${p.apy.toFixed(2)}% APR`).join('\n');
 
 const BOT_TOKEN = process.env['BOT_TOKEN'] ?? '';
 if (!BOT_TOKEN) {
