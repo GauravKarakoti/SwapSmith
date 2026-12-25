@@ -16,9 +16,61 @@ interface YieldPool {
   rewardToken?: string;
 }
 
+const ASSETS = ['USDC', 'USDT', 'DAI', 'ETH', 'WETH', 'WBTC'];
+const CHAINS = ['Ethereum', 'Polygon', 'Arbitrum', 'Optimism', 'Base', 'Avalanche'];
+
+const isListed = (p: YieldPool) =>
+  ASSETS.includes(p.symbol) &&
+  CHAINS.includes(p.chain) &&
+  p.tvlUsd > 100000 &&
+  Number.isFinite(p.apy);
+
+async function fetchDefiLlamaPools(): Promise<YieldPool[]> {
+  const response = await fetch('https://yields.llama.fi/pools');
+  if (!response.ok) throw new Error(`DefiLlama answered ${response.status}`);
+  // The list is in the "data" field of the answer.
+  const { data } = await response.json();
+  if (!Array.isArray(data)) throw new Error('DefiLlama sent no list');
+  const pools = data
+    .map((p: YieldPool & { pool?: string }) => ({ ...p, poolId: p.pool }))
+    .filter(isListed);
+  if (pools.length === 0) throw new Error('DefiLlama sent no matching pools');
+  return pools;
+}
+
+interface BtbMarket {
+  protocol: string;
+  chain: string;
+  supplyApyPct: number;
+  tvlUsd: number;
+}
+
+// Second live source, used when DefiLlama does not answer. Lending markets only.
+async function fetchBtbPools(): Promise<YieldPool[]> {
+  const lists = await Promise.allSettled(
+    ['USDC', 'USDT', 'DAI', 'WETH', 'WBTC'].map(async (token): Promise<YieldPool[]> => {
+      const response = await fetch(`https://mcp.btb.finance/api/v1/lend/rates?token=${token}&limit=20`);
+      if (!response.ok) throw new Error(`BTB answered ${response.status}`);
+      const { markets } = await response.json();
+      return markets.map((m: BtbMarket, i: number) => ({
+        chain: m.chain === 'OP Mainnet' ? 'Optimism' : m.chain,
+        project: m.protocol,
+        symbol: token,
+        apy: m.supplyApyPct,
+        tvlUsd: m.tvlUsd,
+        poolId: `btb-${token}-${i}`,
+      }));
+    })
+  );
+  const pools = lists.flatMap((l) => (l.status === 'fulfilled' ? l.value : [])).filter(isListed);
+  if (pools.length === 0) throw new Error('No live yields available');
+  return pools;
+}
+
 export default function YieldScoutPage() {
   const [pools, setPools] = useState<YieldPool[]>([]);
   const [loading, setLoading] = useState(true);
+  const [unavailable, setUnavailable] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedChain, setSelectedChain] = useState<string>('all');
   const [selectedAsset, setSelectedAsset] = useState<string>('all');
@@ -31,30 +83,12 @@ export default function YieldScoutPage() {
   const fetchYieldData = async () => {
     try {
       setLoading(true);
-      const response = await fetch('https://yields.llama.fi/pools');
-      const data = await response.json();
-
-      const filtered = data.filter((p: {
-        symbol: string;
-        tvlUsd: number;
-        chain: string;
-      }) =>
-        ['USDC', 'USDT', 'DAI', 'ETH', 'WETH', 'WBTC'].includes(p.symbol) &&
-        p.tvlUsd > 100000 &&
-        ['Ethereum', 'Polygon', 'Arbitrum', 'Optimism', 'Base', 'Avalanche'].includes(p.chain)
-      );
-
-      setPools(filtered);
+      setUnavailable(false);
+      setPools(await fetchDefiLlamaPools().catch(fetchBtbPools));
     } catch (error) {
       console.error('Error fetching yield data:', error);
-      // Fallback data
-      setPools([
-        { chain: 'Ethereum', project: 'Aave V3', symbol: 'USDC', tvlUsd: 5000000, apy: 4.2, poolId: 'aave-eth-usdc' },
-        { chain: 'Arbitrum', project: 'Aave V3', symbol: 'USDC', tvlUsd: 3000000, apy: 5.8, poolId: 'aave-arb-usdc' },
-        { chain: 'Ethereum', project: 'Compound V3', symbol: 'USDC', tvlUsd: 4000000, apy: 3.9, poolId: 'comp-eth-usdc' },
-        { chain: 'Ethereum', project: 'Lido', symbol: 'ETH', tvlUsd: 20000000, apy: 3.5, poolId: 'lido-eth' },
-        { chain: 'Ethereum', project: 'Yearn', symbol: 'USDC', tvlUsd: 2000000, apy: 6.2, poolId: 'yearn-eth-usdc' },
-      ]);
+      setPools([]);
+      setUnavailable(true);
     } finally {
       setLoading(false);
     }
@@ -232,7 +266,11 @@ export default function YieldScoutPage() {
 
               {filteredPools.length === 0 && (
                 <div className="text-center py-20">
-                  <p className="text-slate-600 dark:text-zinc-400">No pools found matching your filters</p>
+                  <p className="text-slate-600 dark:text-zinc-400">
+                    {unavailable
+                      ? 'Live yields are unavailable right now. Please try again later.'
+                      : 'No pools found matching your filters'}
+                  </p>
                 </div>
               )}
             </div>
