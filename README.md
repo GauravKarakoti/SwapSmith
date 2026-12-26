@@ -1,19 +1,27 @@
 # SwapSmith 🤖➡️⇄
 
-**Your Voice-Activated Crypto Trading Assistant.**
+**Cross-Chain Web3 Trading, Portfolio Automation & Voice Assistant**
 
-SwapSmith allows you to execute complex, cross-chain cryptocurrency swaps using simple natural language. Powered by the SideShift.ai API and OpenAI.
+SwapSmith combines a Next.js/React web terminal, a TypeScript Telegram bot and worker layer (DCA, limit orders, staking, price alerts), multi-bridge route aggregation, and security/audit tooling.
 
 > "Swap half of my MATIC on Polygon for 50 USDC on Arbitrum."
 
 ## 🚀 Features
 
-- **Natural Language Interface:** Describe the swap you want in plain English.
-- **Cross-Chain Magic:** Seamlessly swap between 200+ assets across 40+ chains.
-- **Voice Input:** (Experimental) Use your microphone to command the agent.
+- **Natural Language & Voice Commands:** Parse swaps, DCA schedules, limit orders, staking, and checkout links via text or audio transcription (Groq Whisper).
+- **Cross-Chain Quotes & Bridge Comparison:** Compare routes across SideShift.ai and bridge providers with gas/fee visibility.
 - **Secure:** Your keys stay yours. Transactions are only executed after your explicit confirmation.
 - **Security Scanner:** Analyze tokens for potential honeypots and risks before swapping.
 - **Real-Time Quotes:** Always get the best available rate via SideShift.
+- **Confirmation & Safety Gates:** Deposit address validation, self-transfer blocking, security scanning, and gas/balance checks before signing.
+- **Automation Workers:** Background monitoring for limit orders, DCA schedules, price alerts, and graceful shutdown handling.
+
+## 🛠️ Architecture
+
+- `frontend/` - Next.js App Router UI, wallet provider, API routes, CSRF/rate-limit middleware, and admin/audit views.
+- `bot/` - Telegraf bot, command parsers, DB layer, and background workers.
+- `shared/` - Shared validation utilities, configs, and bridge/route services.
+- `docs/` - Security, audit log, Docker, and deployment guides.
 
 ## 🛠️ How It Works
 

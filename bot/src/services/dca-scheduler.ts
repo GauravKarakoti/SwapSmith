@@ -2,19 +2,33 @@ import { eq, lte, and, sql, inArray } from 'drizzle-orm';
 import { db, dcaSchedules, orders, watchedOrders, getUser } from './database';
 import { createQuote, createOrder } from './sideshift-client';
 import logger from './logger';
-import { errorRecoveryManager, DCARecoveryStrategy, type RecoveryContext } from '../utils/error-recovery';
+import {
+  errorRecoveryManager,
+  DCARecoveryStrategy,
+  type RecoveryContext,
+} from '../utils/error-recovery';
 
-const MAX_PROCESSING_TIME_MINUTES = parseInt(process.env['DCA_MAX_PROCESSING_TIME_MINUTES'] ?? '10', 10);
-const SCHEDULER_CHECK_INTERVAL_MS = parseInt(process.env['DCA_SCHEDULER_CHECK_INTERVAL_MS'] ?? '60000', 10);
+const MAX_PROCESSING_TIME_MINUTES = Number.parseInt(
+  process.env['DCA_MAX_PROCESSING_TIME_MINUTES'] ?? '10',
+  10
+);
+const SCHEDULER_CHECK_INTERVAL_MS = Number.parseInt(
+  process.env['DCA_SCHEDULER_CHECK_INTERVAL_MS'] ?? '60000',
+  10
+);
 
 export class DCAScheduler {
   private intervalId: NodeJS.Timeout | null = null;
   private isRunning = false;
+  private isProcessing = false;
 
   start() {
     if (this.isRunning) return;
     this.isRunning = true;
-    this.intervalId = setInterval(() => this.processSchedules(), SCHEDULER_CHECK_INTERVAL_MS);
+    void this.processSchedules();
+    this.intervalId = setInterval(() => {
+      void this.processSchedules();
+    }, SCHEDULER_CHECK_INTERVAL_MS);
     logger.info('DCA Scheduler started');
   }
 
@@ -28,6 +42,9 @@ export class DCAScheduler {
   }
 
   async processSchedules() {
+    if (this.isProcessing) return;
+    this.isProcessing = true;
+
     try {
       const now = new Date();
 
@@ -37,7 +54,9 @@ export class DCAScheduler {
         .where(and(eq(dcaSchedules.isActive, 1), lte(dcaSchedules.nextExecutionAt, now)));
 
       if (dueSchedules.length > 0) {
-        const lockTime = new Date(Date.now() + MAX_PROCESSING_TIME_MINUTES * 60 * 1000);
+        const lockTime = new Date(
+          Date.now() + (Number.isFinite(MAX_PROCESSING_TIME_MINUTES) ? MAX_PROCESSING_TIME_MINUTES : 10) * 60 * 1000
+        );
         const ids = dueSchedules.map((s) => s.id);
 
         await db
@@ -48,20 +67,20 @@ export class DCAScheduler {
 
       logger.info(`Checking DCA schedules: found ${dueSchedules.length} due.`);
 
-      for (const schedule of dueSchedules) {
-        this.executeScheduleWithRecovery(schedule).catch((error) => {
-          logger.error(`Unrecoverable error in DCA ${schedule.id}`, error);
-        });
-      }
+      await Promise.allSettled(
+        dueSchedules.map((schedule) => this.executeScheduleWithRecovery(schedule))
+      );
     } catch (e) {
       logger.error('Error in DCA loop', e);
+    } finally {
+      this.isProcessing = false;
     }
   }
 
-  private async executeScheduleWithRecovery(schedule: any): Promise<void> {
-    const execTimestamp = schedule.nextExecutionAt instanceof Date
-      ? schedule.nextExecutionAt.getTime()
-      : new Date(schedule.nextExecutionAt).getTime();
+  private async executeScheduleWithRecovery(schedule: Record<string, unknown>): Promise<void> {
+    const rawExec = schedule.nextExecutionAt;
+    const execTimestamp =
+      rawExec instanceof Date ? rawExec.getTime() : new Date(String(rawExec)).getTime();
     const idempotencyKey = `dca_${schedule.id}_${execTimestamp}`;
 
     await errorRecoveryManager.executeWithRecovery(
@@ -73,25 +92,29 @@ export class DCAScheduler {
     );
   }
 
-  private async executeSchedule(schedule: any, context?: RecoveryContext) {
+  private async executeSchedule(schedule: Record<string, unknown>, context?: RecoveryContext) {
+    const scheduleId = Number(schedule.id);
+    const telegramId = Number(schedule.telegramId);
+    const intervalHours = Number(schedule.intervalHours);
+
     try {
-      const user = await getUser(Number(schedule.telegramId));
+      const user = await getUser(telegramId);
       if (!user?.walletAddress) {
-        logger.warn(`Skipping DCA ${schedule.id}: No wallet address`);
-        await this.releaseLock(schedule.id, schedule.intervalHours);
+        logger.warn(`Skipping DCA ${scheduleId}: No wallet address`);
+        await this.releaseLock(scheduleId, intervalHours);
         return;
       }
 
-      const amount = parseFloat(String(schedule.amountPerOrder));
+      const amount = Number.parseFloat(String(schedule.amountPerOrder));
       if (!Number.isFinite(amount) || amount <= 0) {
-        throw new Error(`Invalid amountPerOrder for DCA schedule ${schedule.id}`);
+        throw new Error(`Invalid amountPerOrder for DCA schedule ${scheduleId}`);
       }
 
       const quote = await createQuote(
-        schedule.fromAsset,
-        schedule.fromNetwork,
-        schedule.toAsset,
-        schedule.toNetwork,
+        String(schedule.fromAsset),
+        String(schedule.fromNetwork),
+        String(schedule.toAsset),
+        String(schedule.toNetwork),
         amount
       );
 
@@ -100,92 +123,80 @@ export class DCAScheduler {
       }
 
       const order = await createOrder(quote.id, user.walletAddress, user.walletAddress);
-
       if (!order.id) {
         throw new Error('Failed to create order - no order ID returned');
       }
 
+      const depositAddr =
+        typeof order.depositAddress === 'string'
+          ? order.depositAddress
+          : order.depositAddress?.address;
+      const depositMemo =
+        typeof order.depositAddress === 'object' ? order.depositAddress?.memo : null;
+
+      if (!depositAddr) {
+        throw new Error('Missing deposit address in order response');
+      }
+
       if (context) {
         errorRecoveryManager.registerRollback(context, {
-          operation: 'cleanup_partial_order',
+          operation: 'cleanup_orders_table',
           execute: async () => {
-            logger.info(`[Rollback] Cleaning up partial order for schedule ${schedule.id}`);
+            logger.info(`[Rollback] Removing order ${order.id} from database`);
           },
         });
       }
 
       await db.transaction(async (tx) => {
-        const depositAddr =
-          typeof order.depositAddress === 'string'
-            ? order.depositAddress
-            : order.depositAddress?.address;
-        const depositMemo =
-          typeof order.depositAddress === 'object'
-            ? order.depositAddress?.memo
-            : null;
-
-        if (!depositAddr) {
-          throw new Error('Missing deposit address in order response');
-        }
-
         await tx.insert(orders).values({
-          telegramId: schedule.telegramId,
+          telegramId,
           sideshiftOrderId: order.id,
           quoteId: quote.id,
-          fromAsset: schedule.fromAsset,
-          fromNetwork: schedule.fromNetwork,
-          fromAmount: schedule.amountPerOrder,
-          toAsset: schedule.toAsset,
-          toNetwork: schedule.toNetwork,
+          fromAsset: String(schedule.fromAsset),
+          fromNetwork: String(schedule.fromNetwork),
+          fromAmount: String(schedule.amountPerOrder),
+          toAsset: String(schedule.toAsset),
+          toNetwork: String(schedule.toNetwork),
           settleAmount: String(quote.settleAmount ?? '0'),
           depositAddress: depositAddr,
           depositMemo: depositMemo || null,
           status: 'pending',
         });
 
-        if (context) {
-          errorRecoveryManager.registerRollback(context, {
-            operation: 'cleanup_orders_table',
-            execute: async () => {
-              logger.info(`[Rollback] Removing order ${order.id} from database`);
-            },
-          });
-        }
-
         await tx
           .insert(watchedOrders)
           .values({
-            telegramId: schedule.telegramId,
+            telegramId,
             sideshiftOrderId: order.id,
             lastStatus: 'pending',
           })
           .onConflictDoNothing();
 
-        const nextExecution = this.calculateNextExecution(schedule.intervalHours);
+        const nextExecution = this.calculateNextExecution(intervalHours);
         await tx
           .update(dcaSchedules)
           .set({
-            ordersExecuted: sql`orders_executed + 1`,
+            ordersExecuted: sql`${dcaSchedules.ordersExecuted} + 1`,
             nextExecutionAt: nextExecution,
           })
-          .where(eq(dcaSchedules.id, schedule.id));
+          .where(eq(dcaSchedules.id, scheduleId));
       });
 
-      logger.info(`Executed DCA Schedule #${schedule.id}, Order: ${order.id}`);
+      logger.info(`Executed DCA Schedule #${scheduleId}, Order: ${order.id}`);
     } catch (error) {
       const recovery = await DCARecoveryStrategy.handleDCAFailure(
-        schedule.id,
-        schedule.telegramId,
+        scheduleId,
+        telegramId,
         error,
-        async (scheduleId, nextExecution) => {
+        async (id, nextExecution) => {
           await db
             .update(dcaSchedules)
             .set({ nextExecutionAt: nextExecution })
-            .where(eq(dcaSchedules.id, Number(scheduleId)));
+            .where(eq(dcaSchedules.id, Number(id)));
         }
       );
 
-      logger.warn(`[DCA Recovery] Schedule ${schedule.id}: ${recovery.strategy} - ${recovery.action}`, {
+      logger.warn(`[DCA Recovery] Schedule ${scheduleId}: ${recovery.strategy} - ${recovery.action}`, {
         error: error instanceof Error ? error.message : error,
         nextRetry: recovery.nextRetry?.toISOString(),
       });
@@ -194,7 +205,6 @@ export class DCAScheduler {
 
   private async releaseLock(scheduleId: number, intervalHours: number): Promise<void> {
     const nextExecution = this.calculateNextExecution(intervalHours);
-
     await db
       .update(dcaSchedules)
       .set({ nextExecutionAt: nextExecution })
@@ -202,7 +212,8 @@ export class DCAScheduler {
   }
 
   private calculateNextExecution(intervalHours: number): Date {
-    const hours = Number.isFinite(Number(intervalHours)) && Number(intervalHours) > 0 ? Number(intervalHours) : 24;
+    const hours =
+      Number.isFinite(intervalHours) && intervalHours > 0 ? intervalHours : 24;
     return new Date(Date.now() + hours * 60 * 60 * 1000);
   }
 }

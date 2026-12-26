@@ -17,6 +17,7 @@ const SIDESHIFT_IP = process.env['SIDESHIFT_CLIENT_IP'] || '127.0.0.1';
 export class StakeOrderWorker {
   private intervalId: NodeJS.Timeout | null = null;
   private isRunning = false;
+  private isChecking = false;
   private bot: Telegraf | null = null;
 
   public start(telegrafBot: Telegraf) {
@@ -29,10 +30,10 @@ export class StakeOrderWorker {
     this.isRunning = true;
 
     logger.info('🚀 [StakeWorker] Starting Stake Order Worker...');
-    this.checkAndProcessStakeOrders();
+    void this.checkAndProcessStakeOrders();
 
     this.intervalId = setInterval(() => {
-      this.checkAndProcessStakeOrders();
+      void this.checkAndProcessStakeOrders();
     }, CHECK_INTERVAL_MS);
   }
 
@@ -46,7 +47,19 @@ export class StakeOrderWorker {
     logger.info('🛑 [StakeWorker] Stake Order Worker stopped.');
   }
 
+  private async safeSendMessage(chatId: number, text: string): Promise<void> {
+    if (!this.bot || !Number.isFinite(chatId)) return;
+    try {
+      await this.bot.telegram.sendMessage(chatId, text, { parse_mode: 'Markdown' });
+    } catch (err) {
+      logger.error('[StakeWorker] Failed to send Telegram notification:', err);
+    }
+  }
+
   private async checkAndProcessStakeOrders(): Promise<void> {
+    if (this.isChecking) return;
+    this.isChecking = true;
+
     try {
       const pendingOrders = await db
         .select()
@@ -67,11 +80,12 @@ export class StakeOrderWorker {
         false,
         'medium'
       );
+    } finally {
+      this.isChecking = false;
     }
   }
 
   private async processStakeOrder(order: StakeOrder): Promise<void> {
-    let notifiedFailure = false;
     try {
       const swapStatus = await getOrderStatus(order.sideshiftOrderId, SIDESHIFT_IP);
 
@@ -80,13 +94,13 @@ export class StakeOrderWorker {
           .update(stakeOrders)
           .set({
             swapStatus: swapStatus.status,
-            settleAmount: swapStatus.settleAmount ? swapStatus.settleAmount.toString() : order.settleAmount,
+            settleAmount: swapStatus.settleAmount
+              ? swapStatus.settleAmount.toString()
+              : order.settleAmount,
           })
           .where(eq(stakeOrders.id, order.id));
 
-        if (this.bot) {
-          await this.notifySwapStatusChange(order, swapStatus.status);
-        }
+        await this.notifySwapStatusChange(order, swapStatus.status);
       }
 
       if (swapStatus.status === 'settled' && order.stakeStatus === 'pending') {
@@ -100,73 +114,97 @@ export class StakeOrderWorker {
         .set({ stakeStatus: 'failed' })
         .where(eq(stakeOrders.id, order.id));
 
-      if (this.bot && !notifiedFailure) {
-        notifiedFailure = true;
-        await this.bot.telegram.sendMessage(
-          Number(order.telegramId),
-          `❌ *Stake Order Failed*\n\n` +
-            `Order ID: \`${order.sideshiftOrderId}\`\n` +
-            `Error: ${error instanceof Error ? error.message : 'Unknown error'}\n\n` +
-            `Your swapped tokens have been safely deposited to your wallet, but automated staking failed.`,
-          { parse_mode: 'Markdown' }
-        );
-      }
+      await this.safeSendMessage(
+        Number(order.telegramId),
+        `❌ *Stake Order Failed*\n\n` +
+          `Order ID: \`${order.sideshiftOrderId}\`\n` +
+          `Error: ${error instanceof Error ? error.message : 'Unknown error'}\n\n` +
+          `Your swapped tokens have been safely deposited to your wallet, but automated staking failed.`
+      );
     }
   }
 
-  private async executeStakingSafely(order: StakeOrder, swapStatus: any): Promise<void> {
-    await db.transaction(async (tx) => {
-      const lockedOrder = await tx
+  private async executeStakingSafely(
+    order: StakeOrder,
+    swapStatus: { settleAmount?: string | number | null }
+  ): Promise<void> {
+    const claimed = await db
+      .update(stakeOrders)
+      .set({ stakeStatus: 'processing' })
+      .where(and(eq(stakeOrders.id, order.id), eq(stakeOrders.stakeStatus, 'pending')))
+      .returning();
+
+    if (claimed.length === 0) {
+      logger.warn(
+        `⚠️ [StakeWorker] Order #${order.id} is already being processed or was cancelled.`
+      );
+      return;
+    }
+
+    const settleAmount = String(swapStatus.settleAmount ?? order.settleAmount ?? '0');
+    const canAutoStake = isAutoStakingAvailable(order.stakeProtocol, order.stakeNetwork);
+
+    const gasRecommendation = await getOptimizationRecommendation(
+      order.stakeNetwork,
+      undefined,
+      false
+    );
+    if (gasRecommendation.method === 'timing' && gasRecommendation.canOptimize) {
+      logger.info(
+        `[StakeWorker] ⏳ High gas detected on ${order.stakeNetwork}. Delaying staking for order ${order.id}.`
+      );
+      await db
         .update(stakeOrders)
-        .set({ stakeStatus: 'processing' })
-        .where(and(eq(stakeOrders.id, order.id), eq(stakeOrders.stakeStatus, 'pending')))
-        .returning();
+        .set({ stakeStatus: 'pending' })
+        .where(eq(stakeOrders.id, order.id));
+      return;
+    }
 
-      if (lockedOrder.length === 0) {
-        logger.warn(`⚠️ [StakeWorker] Order #${order.id} is already being processed or was cancelled.`);
+    if (canAutoStake && order.stakeAddress) {
+      logger.info(
+        `[StakeWorker] ⚡ Attempting auto-stake for order ${order.id} on ${order.stakeProtocol}`
+      );
+
+      try {
+        const stakeTx = await buildStakingTransaction(
+          order.stakeProtocol,
+          settleAmount,
+          order.stakeAddress,
+          order.depositAddress || ''
+        );
+        const estimatedFee = getEstimatedStakingFee(order.stakeProtocol, settleAmount);
+
+        await db
+          .update(stakeOrders)
+          .set({ stakeStatus: 'submitted' })
+          .where(eq(stakeOrders.id, order.id));
+
+        await this.notifyStakingProcessing(order, settleAmount, estimatedFee, stakeTx);
         return;
-      }
-
-      const settleAmount = swapStatus.settleAmount || order.settleAmount || '0';
-      const canAutoStake = isAutoStakingAvailable(order.stakeProtocol, order.stakeNetwork);
-
-      const gasRecommendation = await getOptimizationRecommendation(order.stakeNetwork, undefined, false);
-      if (gasRecommendation.method === 'timing' && gasRecommendation.canOptimize) {
-        logger.info(`[StakeWorker] ⏳ High gas detected on ${order.stakeNetwork}. Delaying staking for order ${order.id}.`);
-        await tx.update(stakeOrders).set({ stakeStatus: 'pending' }).where(eq(stakeOrders.id, order.id));
-        return;
-      }
-
-      if (canAutoStake && order.stakeAddress) {
-        logger.info(`[StakeWorker] ⚡ Attempting auto-stake for order ${order.id} on ${order.stakeProtocol}`);
-
-        try {
-          const stakeTx = await buildStakingTransaction(
-            order.stakeProtocol,
-            settleAmount,
-            order.stakeAddress,
-            order.depositAddress || ''
-          );
-          const estimatedFee = getEstimatedStakingFee(order.stakeProtocol, settleAmount);
-
-          await tx.update(stakeOrders).set({ stakeStatus: 'submitted' }).where(eq(stakeOrders.id, order.id));
-          await this.notifyStakingProcessing(order, settleAmount, estimatedFee, stakeTx);
-        } catch (stakingError) {
-          logger.error(`[StakeWorker] Error building staking tx for ${order.id}:`, stakingError);
-          await tx.update(stakeOrders).set({ stakeStatus: 'pending' }).where(eq(stakeOrders.id, order.id));
-          await this.provideManualStakingInstructions(order, settleAmount);
-        }
-      } else {
-        await tx.update(stakeOrders).set({ stakeStatus: 'pending' }).where(eq(stakeOrders.id, order.id));
+      } catch (stakingError) {
+        logger.error(`[StakeWorker] Error building staking tx for ${order.id}:`, stakingError);
+        await db
+          .update(stakeOrders)
+          .set({ stakeStatus: 'pending' })
+          .where(eq(stakeOrders.id, order.id));
         await this.provideManualStakingInstructions(order, settleAmount);
+        return;
       }
-    });
+    }
+
+    await db
+      .update(stakeOrders)
+      .set({ stakeStatus: 'pending' })
+      .where(eq(stakeOrders.id, order.id));
+    await this.provideManualStakingInstructions(order, settleAmount);
   }
 
-  private async provideManualStakingInstructions(order: StakeOrder, settleAmount: string): Promise<void> {
-    if (!this.bot) return;
-    const instructionsMessage = formatStakingInstructions(order as any, settleAmount);
-    await this.bot.telegram.sendMessage(Number(order.telegramId), instructionsMessage, { parse_mode: 'Markdown' });
+  private async provideManualStakingInstructions(
+    order: StakeOrder,
+    settleAmount: string
+  ): Promise<void> {
+    const instructionsMessage = formatStakingInstructions(order as never, settleAmount);
+    await this.safeSendMessage(Number(order.telegramId), instructionsMessage);
   }
 
   private async notifyStakingProcessing(
@@ -175,9 +213,7 @@ export class StakeOrderWorker {
     estimatedFee: number,
     stakeTx: { to: string; data: string; value: string }
   ): Promise<void> {
-    if (!this.bot) return;
-
-    await this.bot.telegram.sendMessage(
+    await this.safeSendMessage(
       Number(order.telegramId),
       `⚙️ *Staking in Progress*\n\n` +
         `*Order:* \`${order.sideshiftOrderId}\`\n` +
@@ -188,14 +224,11 @@ export class StakeOrderWorker {
         `To: \`${stakeTx.to}\`\n` +
         `Est. Fee: $${estimatedFee.toFixed(2)}\n\n` +
         `⏳ The transaction has been submitted automatically.\n` +
-        `I'll notify you the moment it confirms on-chain!`,
-      { parse_mode: 'Markdown' }
+        `I'll notify you the moment it confirms on-chain!`
     );
   }
 
   private async notifySwapStatusChange(order: StakeOrder, newStatus: string): Promise<void> {
-    if (!this.bot) return;
-
     const emojiMap: Record<string, string> = {
       waiting: '⏳',
       pending: '⏳',
@@ -210,14 +243,17 @@ export class StakeOrderWorker {
     const emoji = emojiMap[newStatus] || '🔔';
     let statusMessage = '';
     if (newStatus === 'settled') {
-      statusMessage = `\n\nGreat news! Your cross-chain swap is complete. Preparing to route your tokens to the staking contract...`;
+      statusMessage =
+        '\n\nGreat news! Your cross-chain swap is complete. Preparing to route your tokens to the staking contract...';
     } else if (newStatus === 'failed') {
-      statusMessage = `\n\n⚠️ Your swap failed. Funds will be refunded to your original address.`;
+      statusMessage =
+        '\n\n⚠️ Your swap failed. Funds will be refunded to your original address.';
     } else if (newStatus === 'refunded') {
-      statusMessage = `\n\n✅ Refund initiated. You'll receive your original tokens shortly.`;
+      statusMessage =
+        "\n\n✅ Refund initiated. You'll receive your original tokens shortly.";
     }
 
-    await this.bot.telegram.sendMessage(
+    await this.safeSendMessage(
       Number(order.telegramId),
       `${emoji} *Swap & Stake Update*\n\n` +
         `*Bridge Order:* \`${order.sideshiftOrderId}\`\n` +
@@ -225,8 +261,7 @@ export class StakeOrderWorker {
         `*From:* ${order.fromAmount} ${order.fromAsset}\n` +
         `*To:* ${order.stakeAsset} (${order.stakeProtocol})\n` +
         `*Destination:* ${order.stakeNetwork}` +
-        statusMessage,
-      { parse_mode: 'Markdown' }
+        statusMessage
     );
   }
 }

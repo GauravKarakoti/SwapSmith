@@ -245,7 +245,7 @@ export class LimitOrderWorker {
       await addWatchedOrder(Number(order.telegramId), bridgeOrder.orderId, 'pending');
       logger.info(`✅ Order #${order.id} executed via ${bestQuote.bridge} (Order ID: ${bridgeOrder.orderId})`);
 
-      if (this.bot) {
+      if (this.bot && Number.isFinite(Number(order.telegramId))) {
         const message =
           `🚀 *Limit Order Triggered!*\n\n` +
           `Condition: ${asset} reached ${triggerPrice}\n` +
@@ -254,10 +254,15 @@ export class LimitOrderWorker {
           `*Action Required:*\n` +
           `Send ${amountStr} ${order.fromAsset} to:\n` +
           `\`${bridgeOrder.depositAddress}\`\n\n` +
-          `Order ID: \`${bridgeOrder.orderId}\``;
+          `Order ID: \`${bridgeOrder.orderId}\``
 
         try {
-          await this.bot.telegram.sendMessage(Number(order.telegramId), message, { parse_mode: 'Markdown' });
+          const [res] = await Promise.allSettled([
+            this.bot.telegram.sendMessage(Number(order.telegramId), message, { parse_mode: 'Markdown' }),
+          ])
+          if (res.status === 'rejected') {
+            logger.error('Failed to send notification to user:', res.reason)
+          }
         } catch (err) {
           logger.error('Failed to send notification to user:', err);
         }

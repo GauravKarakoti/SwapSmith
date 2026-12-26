@@ -1,22 +1,21 @@
 'use client'
 
-import { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect, useCallback } from 'react';
 import { useAccount } from 'wagmi';
 import { Mic, Send, StopCircle, Zap, AlertCircle } from 'lucide-react';
 import SwapConfirmation from './SwapConfirmation';
-import PortfolioSummary, { PortfolioItem } from './PortfolioSummary'; // Added Import
+import PortfolioSummary, { type PortfolioItem } from './PortfolioSummary';
 import TrustIndicators from './TrustIndicators';
 import IntentConfirmation from './IntentConfirmation';
 import GasFeeDisplay from './GasFeeDisplay';
 import GasComparisonChart from './GasComparisonChart';
 import CopyButton from './CopyButton';
-import { ParsedCommand } from '@/utils/groq-client';
+import type { ParsedCommand } from '@/utils/groq-client';
 import { useErrorHandler, ErrorType } from '@/hooks/useErrorHandler';
 import { useVoiceInput } from '@/hooks/useVoiceInput';
 import { useAuth } from '@/hooks/useAuth';
-import axiosClient from '@/lib/axios-client'; // ADD THIS
+import axiosClient from '@/lib/axios-client';
 
-// Export QuoteData to be used in PortfolioSummary
 export interface QuoteData {
   depositAmount: string;
   depositCoin: string;
@@ -35,7 +34,13 @@ interface Message {
   role: 'user' | 'assistant';
   content: string;
   timestamp: Date;
-  type?: 'message' | 'intent_confirmation' | 'swap_confirmation' | 'yield_info' | 'checkout_link' | 'portfolio_summary';
+  type?:
+    | 'message'
+    | 'intent_confirmation'
+    | 'swap_confirmation'
+    | 'yield_info'
+    | 'checkout_link'
+    | 'portfolio_summary';
   data?: {
     parsedCommand?: ParsedCommand;
     quoteData?: QuoteData;
@@ -49,26 +54,28 @@ const CHAT_LOCAL_STORAGE_KEY = 'swapsmith-chatinterface-messages-v1';
 const CHAT_SESSION_ID = 'chat-interface-default';
 const DEFAULT_ASSISTANT_MESSAGE: Message = {
   role: 'assistant',
-  content: "Hello! I can help you swap assets, create payment links, or scout yields.\n\n💡 Tip: Try our Telegram Bot for on-the-go access!",
+  content:
+    "Hello! I can help you swap assets, create payment links, or scout yields.\n\n💡 Tip: Try our Telegram Bot for on-the-go access!",
   timestamp: new Date(),
-  type: 'message'
+  type: 'message',
 };
 
 const normalizeLoadedMessages = (messages: Partial<Message>[] | undefined): Message[] => {
   if (!Array.isArray(messages)) return [];
 
   return messages
-    .filter((msg): msg is Partial<Message> & Pick<Message, 'role' | 'content'> =>
-      !!msg &&
-      (msg.role === 'user' || msg.role === 'assistant') &&
-      typeof msg.content === 'string'
+    .filter(
+      (msg): msg is Partial<Message> & Pick<Message, 'role' | 'content'> =>
+        Boolean(msg) &&
+        (msg.role === 'user' || msg.role === 'assistant') &&
+        typeof msg.content === 'string'
     )
     .map((msg) => ({
       role: msg.role,
       content: msg.content,
       timestamp: msg.timestamp ? new Date(msg.timestamp) : new Date(),
       type: msg.type || 'message',
-      data: msg.data
+      data: msg.data,
     }))
     .filter((msg) => !Number.isNaN(msg.timestamp.getTime()));
 };
@@ -90,16 +97,440 @@ export default function ChatInterface() {
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    fetch('/api/csrf-token', { 
+    fetch('/api/csrf-token', {
       cache: 'no-store',
       headers: {
         'Cache-Control': 'no-cache',
-        'Pragma': 'no-cache'
-      }
+        Pragma: 'no-cache',
+      },
     }).catch(() => console.warn('Failed to pre-fetch CSRF token'));
   }, []);
 
-  // Use unified voice input with fallback
+  const formatTime = (date: Date) => {
+    const hours = date.getHours();
+    const minutes = date.getMinutes();
+    const ampm = hours >= 12 ? 'PM' : 'AM';
+    const displayHours = hours % 12 || 12;
+    return `${displayHours.toString().padStart(2, '0')}:${minutes.toString().padStart(2, '0')} ${ampm}`;
+  };
+
+  const addMessage = useCallback((message: Omit<Message, 'timestamp'>) => {
+    setMessages((prev) => [...prev, { ...message, timestamp: new Date() }]);
+  }, []);
+
+  const executeSwap = useCallback(
+    async (command: ParsedCommand) => {
+      try {
+        const response = await axiosClient.post<QuoteData>('/api/create-swap', {
+          fromAsset: command.fromAsset,
+          toAsset: command.toAsset,
+          amount: command.amount,
+          fromChain: command.fromChain,
+          toChain: command.toChain,
+        });
+
+        const quote = response.data;
+        addMessage({
+          role: 'assistant',
+          content: `Swap Prepared: ${quote.depositAmount} ${quote.depositCoin} → ${quote.settleAmount} ${quote.settleCoin}`,
+          type: 'swap_confirmation',
+          data: { quoteData: quote, confidence: command.confidence },
+        });
+      } catch (error: unknown) {
+        const errorMessage = handleError(error, ErrorType.API_FAILURE, {
+          operation: 'swap_quote',
+          retryable: true,
+        });
+        addMessage({ role: 'assistant', content: errorMessage, type: 'message' });
+      }
+    },
+    [addMessage, handleError]
+  );
+
+  const executeSwapAsync = useCallback(
+    async (
+      fromAsset: string,
+      toAsset: string,
+      amount: number,
+      fromChain: string,
+      toChain: string
+    ): Promise<QuoteData> => {
+      const response = await axiosClient.post<QuoteData>('/api/create-swap', {
+        fromAsset,
+        toAsset,
+        amount,
+        fromChain,
+        toChain,
+      });
+      return response.data;
+    },
+    []
+  );
+
+  const executeDCA = useCallback(
+    async (command: ParsedCommand) => {
+      try {
+        const dcaResponse = await axiosClient.post('/api/create-dca', {
+          fromAsset: command.fromAsset,
+          fromChain: command.fromChain,
+          toAsset: command.toAsset,
+          toChain: command.toChain,
+          amount: command.amount,
+          frequency: command.frequency,
+          dayOfWeek: command.dayOfWeek,
+          dayOfMonth: command.dayOfMonth,
+          settleAddress: address,
+        });
+
+        const result = dcaResponse.data;
+        if (result?.error) throw new Error(result.error);
+
+        addMessage({
+          role: 'assistant',
+          content: `✅ DCA Schedule Created!\n\n📊 Details:\n• ${command.amount} ${command.fromAsset} → ${command.toAsset}\n• Frequency: ${command.frequency}\n${command.dayOfWeek ? `• Day: ${command.dayOfWeek}\n` : ''}${command.dayOfMonth ? `• Date: ${command.dayOfMonth}\n` : ''}\nYour recurring swap is now active!`,
+          type: 'message',
+        });
+      } catch (error: unknown) {
+        const errorMessage = handleError(error, ErrorType.API_FAILURE, {
+          operation: 'dca_creation',
+          retryable: true,
+        });
+        addMessage({ role: 'assistant', content: errorMessage, type: 'message' });
+      }
+    },
+    [addMessage, address, handleError]
+  );
+
+  const executeLimitOrder = useCallback(
+    async (command: ParsedCommand) => {
+      try {
+        const limitOrderResponse = await axiosClient.post('/api/create-limit-order', {
+          fromAsset: command.fromAsset,
+          fromChain: command.fromChain,
+          toAsset: command.toAsset,
+          toChain: command.toChain,
+          amount: command.amount,
+          conditionOperator: command.conditionOperator,
+          conditionValue: command.conditionValue,
+          conditionAsset: command.conditionAsset,
+          settleAddress: address,
+        });
+
+        const result = limitOrderResponse.data;
+        if (result?.error) throw new Error(result.error);
+
+        const operatorText = command.conditionOperator === 'gt' ? 'above' : 'below';
+        addMessage({
+          role: 'assistant',
+          content: `✅ Limit Order Created!\n\n🎯 Order Details:\n• Swap: ${command.amount} ${command.fromAsset} → ${command.toAsset}\n• Trigger: When ${command.conditionAsset} is ${operatorText} $${command.conditionValue}\n\nYour limit order is now monitoring the market!`,
+          type: 'message',
+        });
+      } catch (error: unknown) {
+        const errorMessage = handleError(error, ErrorType.API_FAILURE, {
+          operation: 'limit_order_creation',
+          retryable: true,
+        });
+        addMessage({ role: 'assistant', content: errorMessage, type: 'message' });
+      }
+    },
+    [addMessage, address, handleError]
+  );
+
+  const executeStake = useCallback(
+    async (command: ParsedCommand) => {
+      try {
+        const response = await axiosClient.post('/api/create-stake', {
+          token: command.fromAsset,
+          amount: command.amount,
+          chain: command.fromChain,
+          settleAddress: address,
+        });
+
+        const result = response.data;
+        if (result?.error) throw new Error(result.error);
+
+        const amountText = command.amount ? `${command.amount} ${command.fromAsset}` : `All ${command.fromAsset}`;
+
+        addMessage({
+          role: 'assistant',
+          content: `🥩 Stake Prepared!\n\n📊 Staking Details:\n• Amount: ${amountText}\n• Provider: ${result.provider}\n• Receive: ${result.stakingToken}\n• Est. APR: ${result.apr}%\n• Chain: ${result.chain}\n\nReady to sign the transaction?`,
+          type: 'swap_confirmation',
+          data: {
+            quoteData: {
+              depositAmount: command.amount?.toString() || 'All',
+              depositCoin: command.fromAsset!,
+              depositNetwork: result.chain,
+              depositAddress: result.depositAddress || result.contractAddress || '',
+              rate: '1',
+              settleAmount: result.stakingToken,
+              settleCoin: result.stakingToken,
+              settleNetwork: result.chain,
+              id: result.orderId,
+            },
+            confidence: command.confidence,
+          },
+        });
+      } catch (error: unknown) {
+        const errorMessage = handleError(error, ErrorType.API_FAILURE, {
+          operation: 'stake_creation',
+          retryable: true,
+        });
+        addMessage({ role: 'assistant', content: errorMessage, type: 'message' });
+      }
+    },
+    [addMessage, address, handleError]
+  );
+
+  const processPortfolioBatch = useCallback(
+    async (itemsToProcess: PortfolioItem[], command: ParsedCommand) => {
+      for (const item of itemsToProcess) {
+        try {
+          const fromChain = command.fromChain || 'ethereum';
+          const toChain = item.toChain || command.toChain || 'ethereum';
+
+          const quote = await executeSwapAsync(
+            item.fromAsset,
+            item.toAsset,
+            item.amount,
+            fromChain,
+            toChain
+          );
+
+          setMessages((prev) => {
+            const msgIndex = prev.findLastIndex((m) => m.type === 'portfolio_summary');
+            if (msgIndex === -1) return prev;
+            const msg = prev[msgIndex];
+            if (!msg.data?.portfolioItems) return prev;
+
+            const newItems = msg.data.portfolioItems.map((i) =>
+              i.id === item.id ? { ...i, status: 'success' as const, quote } : i
+            );
+
+            const next = [...prev];
+            next[msgIndex] = { ...msg, data: { ...msg.data, portfolioItems: newItems } };
+            return next;
+          });
+        } catch (error: unknown) {
+          const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+          setMessages((prev) => {
+            const msgIndex = prev.findLastIndex((m) => m.type === 'portfolio_summary');
+            if (msgIndex === -1) return prev;
+            const msg = prev[msgIndex];
+            if (!msg.data?.portfolioItems) return prev;
+
+            const newItems = msg.data.portfolioItems.map((i) =>
+              i.id === item.id ? { ...i, status: 'error' as const, error: errorMessage } : i
+            );
+
+            const next = [...prev];
+            next[msgIndex] = { ...msg, data: { ...msg.data, portfolioItems: newItems } };
+            return next;
+          });
+        }
+      }
+    },
+    [executeSwapAsync]
+  );
+
+  const handlePortfolioRetry = useCallback(
+    (failedItems: PortfolioItem[], originalCommand: ParsedCommand) => {
+      setMessages((prev) => {
+        const msgIndex = prev.findLastIndex((m) => m.type === 'portfolio_summary');
+        if (msgIndex === -1) return prev;
+        const msg = prev[msgIndex];
+        if (!msg.data?.portfolioItems) return prev;
+
+        const newItems = msg.data.portfolioItems.map((item) =>
+          failedItems.some((f) => f.id === item.id)
+            ? { ...item, status: 'pending' as const, error: undefined }
+            : item
+        );
+
+        const next = [...prev];
+        next[msgIndex] = { ...msg, data: { ...msg.data, portfolioItems: newItems } };
+        return next;
+      });
+
+      void processPortfolioBatch(failedItems, originalCommand);
+    },
+    [processPortfolioBatch]
+  );
+
+  const processCommand = useCallback(
+    async (text: string) => {
+      setIsLoading(true);
+
+      try {
+        const response = await axiosClient.post<ParsedCommand>('/api/parse-command', {
+          message: text,
+        });
+        const command = response.data;
+
+        if (!command.success && command.intent !== 'yield_scout') {
+          addMessage({
+            role: 'assistant',
+            content: `I couldn't understand. ${command.validationErrors.join(', ')}`,
+            type: 'message',
+          });
+          setCurrentConfidence(0);
+          return;
+        }
+
+        setCurrentConfidence(command.confidence);
+
+        if (command.intent === 'yield_scout') {
+          const yieldRes = await axiosClient.get<{ message?: string }>('/api/yields');
+          addMessage({
+            role: 'assistant',
+            content: yieldRes.data?.message || 'No yield opportunities available.',
+            type: 'yield_info',
+          });
+          return;
+        }
+
+        if (command.intent === 'checkout') {
+          let finalAddress = command.settleAddress;
+          if (!finalAddress) {
+            if (!isConnected || !address) {
+              addMessage({
+                role: 'assistant',
+                content: 'To create a receive link for yourself, please connect your wallet first.',
+                type: 'message',
+              });
+              return;
+            }
+            finalAddress = address;
+          }
+
+          const checkoutRes = await axiosClient.post('/api/create-checkout', {
+            settleAsset: command.settleAsset,
+            settleNetwork: command.settleNetwork,
+            settleAmount: command.settleAmount,
+            settleAddress: finalAddress,
+          });
+          const checkoutData = checkoutRes.data;
+          if (checkoutData?.error) throw new Error(checkoutData.error);
+
+          addMessage({
+            role: 'assistant',
+            content: `Payment Link Created for ${checkoutData.settleAmount} ${checkoutData.settleCoin} on ${command.settleNetwork}`,
+            type: 'checkout_link',
+            data: { url: checkoutData.url },
+          });
+          return;
+        }
+
+        if (command.intent === 'portfolio' && command.portfolio) {
+          if (command.requiresConfirmation || command.confidence < 80) {
+            setPendingCommand(command);
+            addMessage({
+              role: 'assistant',
+              content: '',
+              type: 'intent_confirmation',
+              data: { parsedCommand: command },
+            });
+            return;
+          }
+
+          const items: PortfolioItem[] = command.portfolio.map((item, index) => ({
+            id: `${item.toAsset}-${index}`,
+            fromAsset: command.fromAsset || 'ETH',
+            toAsset: item.toAsset,
+            amount: ((command.amount ?? 0) * item.percentage) / 100,
+            status: 'pending',
+            toChain: item.toChain,
+          }));
+
+          addMessage({
+            role: 'assistant',
+            content: `📊 **Portfolio Strategy Detected**\nSplitting ${command.amount} ${command.fromAsset}...`,
+            type: 'portfolio_summary',
+            data: { portfolioItems: items, parsedCommand: command },
+          });
+
+          await processPortfolioBatch(items, command);
+          return;
+        }
+
+        if (command.intent === 'dca') {
+          if (command.requiresConfirmation || command.confidence < 80) {
+            setPendingCommand(command);
+            addMessage({
+              role: 'assistant',
+              content: '',
+              type: 'intent_confirmation',
+              data: { parsedCommand: command },
+            });
+          } else {
+            await executeDCA(command);
+          }
+          return;
+        }
+
+        if (command.intent === 'stake') {
+          if (command.requiresConfirmation || command.confidence < 80) {
+            setPendingCommand(command);
+            addMessage({
+              role: 'assistant',
+              content: '',
+              type: 'intent_confirmation',
+              data: { parsedCommand: command },
+            });
+          } else {
+            await executeStake(command);
+          }
+          return;
+        }
+
+        if (command.intent === 'swap' && command.conditionOperator && command.conditionValue) {
+          if (command.requiresConfirmation || command.confidence < 80) {
+            setPendingCommand(command);
+            addMessage({
+              role: 'assistant',
+              content: '',
+              type: 'intent_confirmation',
+              data: { parsedCommand: command },
+            });
+          } else {
+            await executeLimitOrder(command);
+          }
+          return;
+        }
+
+        if (command.requiresConfirmation || command.confidence < 80) {
+          setPendingCommand(command);
+          addMessage({
+            role: 'assistant',
+            content: '',
+            type: 'intent_confirmation',
+            data: { parsedCommand: command },
+          });
+        } else {
+          await executeSwap(command);
+        }
+      } catch (error: unknown) {
+        const errorMessage = handleError(error, ErrorType.API_FAILURE, {
+          operation: 'command_processing',
+          retryable: true,
+        });
+        addMessage({ role: 'assistant', content: errorMessage, type: 'message' });
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    [
+      addMessage,
+      address,
+      executeDCA,
+      executeLimitOrder,
+      executeStake,
+      executeSwap,
+      handleError,
+      isConnected,
+      processPortfolioBatch,
+    ]
+  );
+
   const {
     isListening: isRecording,
     isSupported: isAudioSupported,
@@ -112,41 +543,37 @@ export default function ChatInterface() {
     error: audioError,
     resetTranscript,
     clearError,
-    retryCount
+    retryCount,
   } = useVoiceInput({
-    onError: (error) => {
-      // Add clear error message to chat
-      const errorMsg = `🎤 Voice input failed: ${error}\n\n📝 **Please use text input instead.** You can type your command in the input field below.`;
+    onError: (err) => {
       addMessage({
         role: 'assistant',
-        content: errorMsg,
-        type: 'message'
+        content: `🎤 Voice input failed: ${err}\n\n📝 **Please use text input instead.**`,
+        type: 'message',
       });
-      // Auto-focus text input on voice failure
       setTimeout(() => inputRef.current?.focus(), 100);
     },
     onTranscriptChange: (transcript) => {
-      // Update input with real-time transcript from Speech API
       if (inputMethod === 'speech-api') {
         setInput(transcript);
       }
-    }
+    },
   });
 
   const prevIsRecordingRef = useRef(isRecording);
-  const voiceErrorTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
-    // If recording just stopped and we have a transcript, send it
     if (prevIsRecordingRef.current && !isRecording && voiceTranscript.trim()) {
       const text = voiceTranscript.trim();
       addMessage({ role: 'user', content: text, type: 'message' });
-      setTimeout(() => processCommand(text), 500);
+      setTimeout(() => {
+        void processCommand(text);
+      }, 500);
       setInput('');
-      resetTranscript(); // Clear the transcript after sending
+      resetTranscript();
     }
     prevIsRecordingRef.current = isRecording;
-  }, [isRecording, voiceTranscript, resetTranscript]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [addMessage, isRecording, processCommand, resetTranscript, voiceTranscript]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -171,7 +598,6 @@ export default function ChatInterface() {
     const loadPersistedMessages = async () => {
       if (isAuthLoading) return;
 
-      // Guest flow: load from localStorage
       if (!isAuthenticated || !user?.uid) {
         const localMessages = loadLocalMessages();
         if (!isCancelled) {
@@ -181,28 +607,33 @@ export default function ChatInterface() {
         return;
       }
 
-      // Authenticated flow: load from PostgreSQL (via API)
       try {
         const response = await fetch(
           `/api/chat/history?userId=${encodeURIComponent(user.uid)}&sessionId=${encodeURIComponent(CHAT_SESSION_ID)}&limit=200`
         );
-
-        if (!response.ok) {
-          throw new Error(`Failed to load chat history: ${response.status}`);
-        }
+        if (!response.ok) throw new Error(`Failed to load chat history: ${response.status}`);
 
         const payload = await response.json();
         const dbHistory = Array.isArray(payload.history) ? payload.history : [];
         const normalizedDbMessages: Message[] = dbHistory
           .slice()
           .reverse()
-          .map((item: { role: Message['role']; content: string; createdAt: string; metadata?: { type?: Message['type']; data?: Message['data']; timestamp?: string } | null }) => ({
-            role: item.role,
-            content: item.content,
-            timestamp: item.metadata?.timestamp ? new Date(item.metadata.timestamp) : new Date(item.createdAt),
-            type: item.metadata?.type || 'message',
-            data: item.metadata?.data
-          }))
+          .map(
+            (item: {
+              role: Message['role'];
+              content: string;
+              createdAt: string;
+              metadata?: { type?: Message['type']; data?: Message['data']; timestamp?: string } | null;
+            }) => ({
+              role: item.role,
+              content: item.content,
+              timestamp: item.metadata?.timestamp
+                ? new Date(item.metadata.timestamp)
+                : new Date(item.createdAt),
+              type: item.metadata?.type || 'message',
+              data: item.metadata?.data,
+            })
+          )
           .filter((msg: Message) => !Number.isNaN(msg.timestamp.getTime()));
 
         if (!isCancelled && normalizedDbMessages.length) {
@@ -211,7 +642,6 @@ export default function ChatInterface() {
           return;
         }
 
-        // If DB is empty, hydrate from local guest messages once (migration path)
         const localMessages = loadLocalMessages();
         if (!isCancelled) {
           setMessages(localMessages.length ? localMessages : [DEFAULT_ASSISTANT_MESSAGE]);
@@ -231,9 +661,7 @@ export default function ChatInterface() {
 
     return () => {
       isCancelled = true;
-      if (saveTimeoutRef.current) {
-        clearTimeout(saveTimeoutRef.current);
-      }
+      if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
     };
   }, [isAuthenticated, isAuthLoading, user?.uid]);
 
@@ -241,9 +669,7 @@ export default function ChatInterface() {
     if (!hasLoadedPersistenceRef.current || isAuthLoading) return;
     const sequence = ++saveSequenceRef.current;
 
-    if (saveTimeoutRef.current) {
-      clearTimeout(saveTimeoutRef.current);
-    }
+    if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
 
     saveTimeoutRef.current = setTimeout(async () => {
       if (sequence !== saveSequenceRef.current) return;
@@ -253,21 +679,20 @@ export default function ChatInterface() {
         content: msg.content,
         timestamp: msg.timestamp.toISOString(),
         type: msg.type || 'message',
-        data: msg.data
+        data: msg.data,
       }));
 
-      // Guest flow persistence
       if (!isAuthenticated || !user?.uid) {
         localStorage.setItem(CHAT_LOCAL_STORAGE_KEY, JSON.stringify(normalizedForSave));
         return;
       }
 
-      // Authenticated flow persistence to PostgreSQL (snapshot strategy)
       try {
         if (sequence !== saveSequenceRef.current) return;
-        await fetch(`/api/chat/history?userId=${encodeURIComponent(user.uid)}&sessionId=${encodeURIComponent(CHAT_SESSION_ID)}`, {
-          method: 'DELETE'
-        });
+        await fetch(
+          `/api/chat/history?userId=${encodeURIComponent(user.uid)}&sessionId=${encodeURIComponent(CHAT_SESSION_ID)}`,
+          { method: 'DELETE' }
+        );
 
         for (const msg of normalizedForSave) {
           if (sequence !== saveSequenceRef.current) return;
@@ -283,13 +708,12 @@ export default function ChatInterface() {
               metadata: {
                 type: msg.type,
                 data: msg.data,
-                timestamp: msg.timestamp
-              }
-            })
+                timestamp: msg.timestamp,
+              },
+            }),
           });
         }
 
-        // Keep local cache as fallback for temporary API/DB outages
         localStorage.setItem(CHAT_LOCAL_STORAGE_KEY, JSON.stringify(normalizedForSave));
       } catch (error) {
         console.error('Failed to save chat history to database:', error);
@@ -298,466 +722,47 @@ export default function ChatInterface() {
     }, 400);
 
     return () => {
-      if (saveTimeoutRef.current) {
-        clearTimeout(saveTimeoutRef.current);
-      }
+      if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
     };
-  }, [messages, isAuthenticated, isAuthLoading, user?.uid, address]);
+  }, [address, isAuthenticated, isAuthLoading, messages, user?.uid]);
 
   useEffect(() => {
     if (audioError) {
-      // The error message is already being added by the `onError` callback 
-      // passed into `useVoiceInput` at the top of the file.
       setTimeout(() => inputRef.current?.focus(), 100);
     }
   }, [audioError]);
-
-  const formatTime = (date: Date) => {
-    const hours = date.getHours();
-    const minutes = date.getMinutes();
-    const ampm = hours >= 12 ? 'PM' : 'AM';
-    const displayHours = hours % 12 || 12;
-    return `${displayHours.toString().padStart(2, '0')}:${minutes.toString().padStart(2, '0')} ${ampm}`;
-  };
-
-  const addMessage = (message: Omit<Message, 'timestamp'>) => {
-    setMessages(prev => [...prev, { ...message, timestamp: new Date() }]);
-  };
-
-
-  const executeSwapAsync = async (
-    fromAsset: string,
-    toAsset: string,
-    amount: number,
-    fromChain: string,
-    toChain: string
-  ): Promise<QuoteData> => {
-    // CHANGED: authenticatedFetch -> axiosClient.post
-    const response = await axiosClient.post<QuoteData>('/api/create-swap', {
-      fromAsset, toAsset, amount, fromChain, toChain
-    });
-    
-    // We don't need `if (quote.error) throw new Error` because axios throws on 400/500s automatically
-    return response.data;
-  };
-
-  const handlePortfolioRetry = (failedItems: PortfolioItem[], originalCommand: ParsedCommand) => {
-    // 1. Reset failed items to pending in UI
-    setMessages(prev => {
-      const msgIndex = prev.findLastIndex(m => m.type === 'portfolio_summary');
-      if (msgIndex === -1) return prev;
-      const msg = prev[msgIndex];
-      if (!msg.data?.portfolioItems) return prev;
-      const newItems = msg.data.portfolioItems.map(item => {
-        if (failedItems.some(f => f.id === item.id)) {
-          return { ...item, status: 'pending' as const, error: undefined };
-        }
-        return item;
-      });
-
-      const newMsg = { ...msg, data: { ...msg.data, portfolioItems: newItems } };
-      const newMessages = [...prev];
-      newMessages[msgIndex] = newMsg;
-      return newMessages;
-    });
-
-    // 2. Trigger execution
-    processPortfolioBatch(failedItems, originalCommand);
-  };
-
-  const processPortfolioBatch = async (itemsToProcess: PortfolioItem[], command: ParsedCommand) => {
-    for (const item of itemsToProcess) {
-      try {
-        const fromChain = command.fromChain || 'ethereum';
-        const toChain = item.toChain || command.toChain || 'ethereum';
-
-        const quote = await executeSwapAsync(
-          item.fromAsset,
-          item.toAsset,
-          item.amount,
-          fromChain,
-          toChain
-        );
-
-        // Update Success
-        setMessages(prev => {
-          const msgIndex = prev.findLastIndex(m => m.type === 'portfolio_summary');
-          if (msgIndex === -1) return prev;
-          const msg = prev[msgIndex];
-          if (!msg.data?.portfolioItems) return prev;
-
-          const newItems = msg.data.portfolioItems.map(i =>
-            i.id === item.id ? { ...i, status: 'success' as const, quote } : i
-          );
-
-          const newMessages = [...prev];
-          newMessages[msgIndex] = { ...msg, data: { ...msg.data, portfolioItems: newItems } };
-          return newMessages;
-        });
-
-      } catch (error: unknown) {
-        const errorMessage = error instanceof Error ? error.message : "Unknown error";
-        // Update Error
-        setMessages(prev => {
-          const msgIndex = prev.findLastIndex(m => m.type === 'portfolio_summary');
-          if (msgIndex === -1) return prev;
-          const msg = prev[msgIndex];
-          if (!msg.data?.portfolioItems) return prev;
-
-          const newItems = msg.data.portfolioItems.map(i =>
-            i.id === item.id ? { ...i, status: 'error' as const, error: errorMessage } : i
-          );
-
-          const newMessages = [...prev];
-          newMessages[msgIndex] = { ...msg, data: { ...msg.data, portfolioItems: newItems } };
-          return newMessages;
-        });
-      }
-    }
-  };
-
-  const processCommand = async (text: string) => {
-    if (!isLoading) setIsLoading(true);
-
-    try {
-      // CHANGED: authenticatedFetch -> axiosClient.post
-      const response = await axiosClient.post<ParsedCommand>('/api/parse-command', {
-        message: text
-      });
-
-      const command = response.data; // Axios puts the JSON in .data
-
-      if (!command.success && command.intent !== 'yield_scout') {
-        addMessage({
-          role: 'assistant',
-          content: `I couldn't understand. ${command.validationErrors.join(', ')}`,
-          type: 'message'
-        });
-        setCurrentConfidence(0);
-        setIsLoading(false);
-        return;
-      }
-
-      setCurrentConfidence(command.confidence);
-
-      // Handle Yield Scout
-      if (command.intent === 'yield_scout') {
-        const yieldRes = await fetch('/api/yields');
-        const yieldData = await yieldRes.json();
-        addMessage({
-          role: 'assistant',
-          content: yieldData.message,
-          type: 'yield_info'
-        });
-        setIsLoading(false);
-        return;
-      }
-
-      // Handle Checkout (Payment Links)
-      if (command.intent === 'checkout') {
-        let finalAddress = command.settleAddress;
-
-        if (!finalAddress) {
-          if (!isConnected || !address) {
-            addMessage({
-              role: 'assistant',
-              content: "To create a receive link for yourself, please connect your wallet first.",
-              type: 'message'
-            });
-            setIsLoading(false);
-            return;
-          }
-          finalAddress = address;
-        }
-
-        const response = await axiosClient.post('/api/create-checkout', {
-          settleAsset: command.settleAsset,
-          settleNetwork: command.settleNetwork,
-          settleAmount: command.settleAmount,
-          settleAddress: finalAddress
-        });
-        const checkoutData = response.data;
-
-        if (checkoutData.error) throw new Error(checkoutData.error);
-
-        addMessage({
-          role: 'assistant',
-          content: `Payment Link Created for ${checkoutData.settleAmount} ${checkoutData.settleCoin} on ${command.settleNetwork}`,
-          type: 'checkout_link',
-          data: { url: checkoutData.url }
-        });
-        setIsLoading(false);
-        return;
-      }
-
-      // Handle Portfolio
-      if (command.intent === 'portfolio' && command.portfolio) {
-        if (command.requiresConfirmation || command.confidence < 80) {
-          setPendingCommand(command);
-          addMessage({ role: 'assistant', content: '', type: 'intent_confirmation', data: { parsedCommand: command } });
-          setIsLoading(false);
-          return;
-        }
-
-        // Prepare Portfolio Items
-        const items: PortfolioItem[] = command.portfolio.map((item: any, index: any) => ({
-          id: `${item.toAsset}-${index}`,
-          fromAsset: command.fromAsset || 'ETH',
-          toAsset: item.toAsset,
-          amount: (command.amount! * item.percentage) / 100,
-          status: 'pending',
-          toChain: item.toChain
-        }));
-
-        addMessage({
-          role: 'assistant',
-          content: `📊 **Portfolio Strategy Detected**\nSplitting ${command.amount} ${command.fromAsset}...`,
-          type: 'portfolio_summary',
-          data: { portfolioItems: items, parsedCommand: command }
-        });
-
-        await processPortfolioBatch(items, command);
-
-        setIsLoading(false);
-        return;
-      }
-
-      // Handle DCA (Dollar Cost Averaging)
-      if (command.intent === 'dca') {
-        if (command.requiresConfirmation || command.confidence < 80) {
-          setPendingCommand(command);
-          addMessage({ role: 'assistant', content: '', type: 'intent_confirmation', data: { parsedCommand: command } });
-        } else {
-          await executeDCA(command);
-        }
-        setIsLoading(false);
-        return;
-      }
-
-      // Handle Stake Intent
-      if (command.intent === 'stake') {
-        if (command.requiresConfirmation || command.confidence < 80) {
-          setPendingCommand(command);
-          addMessage({ role: 'assistant', content: '', type: 'intent_confirmation', data: { parsedCommand: command } });
-        } else {
-          await executeStake(command);
-        }
-        setIsLoading(false);
-        return;
-      }
-
-      // Handle Limit Orders (have conditions on swap intent)
-      if (command.intent === 'swap' && command.conditionOperator && command.conditionValue) {
-        if (command.requiresConfirmation || command.confidence < 80) {
-          setPendingCommand(command);
-          addMessage({ role: 'assistant', content: '', type: 'intent_confirmation', data: { parsedCommand: command } });
-        } else {
-          await executeLimitOrder(command);
-        }
-        setIsLoading(false);
-        return;
-      }
-
-      // Handle Swap (Standard Flow)
-      if (command.requiresConfirmation || command.confidence < 80) {
-        setPendingCommand(command);
-        addMessage({ role: 'assistant', content: '', type: 'intent_confirmation', data: { parsedCommand: command } });
-      } else {
-        await executeSwap(command);
-      }
-
-    } catch (error: unknown) {
-      const errorMessage = handleError(error, ErrorType.API_FAILURE, {
-        operation: 'command_processing',
-        retryable: true
-      });
-      addMessage({ role: 'assistant', content: errorMessage, type: 'message' });
-    } finally {
-      setIsLoading(false);
-    }
-  };
 
   const handleSend = () => {
     if (!input.trim()) return;
     const text = input;
     setInput('');
     addMessage({ role: 'user', content: text, type: 'message' });
-    processCommand(text);
-  };
-
-  const executeSwap = async (command: ParsedCommand) => {
-    try {
-      // CHANGED: authenticatedFetch -> axiosClient.post
-      const response = await axiosClient.post<QuoteData>('/api/create-swap', {
-        fromAsset: command.fromAsset,
-        toAsset: command.toAsset,
-        amount: command.amount,
-        fromChain: command.fromChain,
-        toChain: command.toChain
-      });
-
-      const quote = response.data;
-
-      addMessage({
-        role: 'assistant',
-        content: `Swap Prepared: ${quote.depositAmount} ${quote.depositCoin} → ${quote.settleAmount} ${quote.settleCoin}`,
-        type: 'swap_confirmation',
-        data: { quoteData: quote, confidence: command.confidence }
-      });
-    } catch (error: unknown) {
-      const errorMessage = handleError(error, ErrorType.API_FAILURE, {
-        operation: 'swap_quote',
-        retryable: true
-      });
-      addMessage({ role: 'assistant', content: errorMessage, type: 'message' });
-    }
-  };
-
-  const executeDCA = async (command: ParsedCommand) => {
-    try {
-      // CHANGED: authenticatedFetch -> axiosClient.post
-      const dcaResponse = await axiosClient.post('/api/create-dca', {
-        fromAsset: command.fromAsset,
-        fromChain: command.fromChain,
-        toAsset: command.toAsset,
-        toChain: command.toChain,
-        amount: command.amount,
-        frequency: command.frequency,
-        dayOfWeek: command.dayOfWeek,
-        dayOfMonth: command.dayOfMonth,
-        settleAddress: address
-      });
-
-      const result = await dcaResponse.data;
-      if (result.error) throw new Error(result.error);
-
-      addMessage({
-        role: 'assistant',
-        content: `✅ DCA Schedule Created!\n\n📊 Details:\n• ${command.amount} ${command.fromAsset} → ${command.toAsset}\n• Frequency: ${command.frequency}\n${command.dayOfWeek ? `• Day: ${command.dayOfWeek}` : ''}\n${command.dayOfMonth ? `• Date: ${command.dayOfMonth}` : ''}\n\nYour recurring swap is now active!`,
-        type: 'message'
-      });
-    } catch (error: unknown) {
-      const errorMessage = handleError(error, ErrorType.API_FAILURE, {
-        operation: 'dca_creation',
-        retryable: true
-      });
-      addMessage({ role: 'assistant', content: errorMessage, type: 'message' });
-    }
-  };
-
-  const executeLimitOrder = async (command: ParsedCommand) => {
-    try {
-      // CHANGED: authenticatedFetch -> axiosClient.post
-      const limitOrderResponse = await axiosClient.post('/api/create-limit-order', {
-        fromAsset: command.fromAsset,
-        fromChain: command.fromChain,
-        toAsset: command.toAsset,
-        toChain: command.toChain,
-        amount: command.amount,
-        conditionOperator: command.conditionOperator,
-        conditionValue: command.conditionValue,
-        conditionAsset: command.conditionAsset,
-        settleAddress: address 
-      });
-
-      const result = await limitOrderResponse.data;
-      if (result.error) throw new Error(result.error);
-
-      const operatorText = command.conditionOperator === 'gt' ? 'above' : 'below';
-      addMessage({
-        role: 'assistant',
-        content: `✅ Limit Order Created!\n\n🎯 Order Details:\n• Swap: ${command.amount} ${command.fromAsset} → ${command.toAsset}\n• Trigger: When ${command.conditionAsset} is ${operatorText} $${command.conditionValue}\n\nYour limit order is now monitoring the market!`,
-        type: 'message'
-      });
-    } catch (error: unknown) {
-      const errorMessage = handleError(error, ErrorType.API_FAILURE, {
-        operation: 'limit_order_creation',
-        retryable: true
-      });
-      addMessage({ role: 'assistant', content: errorMessage, type: 'message' });
-    }
-  };
-
-  const executeStake = async (command: ParsedCommand) => {
-    try {
-      // CHANGED: authenticatedFetch -> axiosClient.post
-      const response = await axiosClient.post('/api/create-stake', {
-        token: command.fromAsset,
-        amount: command.amount,
-        chain: command.fromChain,
-        settleAddress: address 
-      });
-      
-      const result = response.data;
-      if (result.error) throw new Error(result.error);
-      
-      const amountText = command.amount ? `${command.amount} ${command.fromAsset}` : `All ${command.fromAsset}`;
-      
-      addMessage({
-        role: 'assistant',
-        content: `🥩 Stake Prepared!
-
-📊 Staking Details:
-• Amount: ${amountText}
-• Provider: ${result.provider}
-• Receive: ${result.stakingToken}
-• Est. APR: ${result.apr}%
-• Chain: ${result.chain}
-
-Ready to sign the transaction?`,
-        type: 'swap_confirmation', // Reuse swap confirmation UI for signing
-        data: {
-          quoteData: {
-            depositAmount: command.amount?.toString() || 'All',
-            depositCoin: command.fromAsset!,
-            depositNetwork: result.chain,
-            depositAddress: result.depositAddress || result.contractAddress || '', // <-- Add this line
-            rate: '1',
-            settleAmount: result.stakingToken,
-            settleCoin: result.stakingToken,
-            settleNetwork: result.chain,
-            id: result.orderId
-          },
-          confidence: command.confidence
-        }
-      });
-    } catch (error: unknown) {
-      const errorMessage = handleError(error, ErrorType.API_FAILURE, {
-        operation: 'stake_creation',
-        retryable: true
-      });
-      addMessage({ role: 'assistant', content: errorMessage, type: 'message' });
-    }
+    void processCommand(text);
   };
 
   const handleIntentConfirm = async (confirmed: boolean) => {
     if (confirmed && pendingCommand) {
-      if (pendingCommand.intent === 'portfolio') {
-        const confirmedCmd = { ...pendingCommand, requiresConfirmation: false, confidence: pendingCommand.confidence };
+      if (pendingCommand.intent === 'portfolio' && pendingCommand.portfolio) {
+        const items: PortfolioItem[] = pendingCommand.portfolio.map((item, index) => ({
+          id: `${item.toAsset}-${index}`,
+          fromAsset: pendingCommand.fromAsset || 'ETH',
+          toAsset: item.toAsset,
+          amount: ((pendingCommand.amount ?? 0) * item.percentage) / 100,
+          status: 'pending',
+          toChain: item.toChain,
+        }));
 
-        if (confirmedCmd.portfolio) {
-          const items: PortfolioItem[] = confirmedCmd.portfolio.map((item, index) => ({
-            id: `${item.toAsset}-${index}`,
-            fromAsset: confirmedCmd.fromAsset || 'ETH',
-            toAsset: item.toAsset,
-            amount: (confirmedCmd.amount! * item.percentage) / 100,
-            status: 'pending',
-            toChain: item.toChain
-          }));
+        addMessage({
+          role: 'assistant',
+          content: `📊 **Portfolio Strategy Executing**\nSplitting ${pendingCommand.amount} ${pendingCommand.fromAsset}...`,
+          type: 'portfolio_summary',
+          data: { portfolioItems: items, parsedCommand: pendingCommand },
+        });
 
-          addMessage({
-            role: 'assistant',
-            content: `📊 **Portfolio Strategy Executing**\nSplitting ${confirmedCmd.amount} ${confirmedCmd.fromAsset}...`,
-            type: 'portfolio_summary',
-            data: { portfolioItems: items, parsedCommand: confirmedCmd }
-          });
-
-          await processPortfolioBatch(items, confirmedCmd);
-        }
+        await processPortfolioBatch(items, pendingCommand);
       } else if (pendingCommand.intent === 'dca') {
         await executeDCA(pendingCommand);
       } else if (pendingCommand.conditionOperator && pendingCommand.conditionValue) {
-        // Limit Order (swap with conditions)
         await executeLimitOrder(pendingCommand);
       } else {
         await executeSwap(pendingCommand);
@@ -773,56 +778,46 @@ Ready to sign the transaction?`,
       setIsLoading(true);
       try {
         const audioBlob = await stopRecording();
-
-        // If we got an audio blob, it means we used MediaRecorder fallback
-        // Send to Whisper API for transcription
         if (audioBlob) {
-          // Determine the file extension based on the actual recorded MIME type
           let ext = 'wav';
           const type = audioBlob.type.toLowerCase();
           if (type.includes('webm')) ext = 'webm';
           else if (type.includes('mp4')) ext = 'mp4';
           else if (type.includes('ogg')) ext = 'ogg';
 
-          const audioFile = new File([audioBlob], `voice_command.${ext}`, { type: audioBlob.type || 'audio/wav' });
-
+          const audioFile = new File([audioBlob], `voice_command.${ext}`, {
+            type: audioBlob.type || 'audio/wav',
+          });
           const formData = new FormData();
           formData.append('file', audioFile);
 
           const response = await axiosClient.post('/api/transcribe', formData);
-
           const data = response.data;
+          if (data?.error) throw new Error(data.error);
 
-          if (data.error) throw new Error(data.error);
-
-          if (data.text) {
+          if (data?.text) {
             addMessage({ role: 'user', content: data.text, type: 'message' });
-            processCommand(data.text);
+            void processCommand(data.text);
           }
-        } else {
-          // If no blob, we used Speech API - transcript is already in the input
-          if (voiceTranscript || input) {
-            const finalText = voiceTranscript || input;
-            addMessage({ role: 'user', content: finalText, type: 'message' });
-            processCommand(finalText);
-            setInput('');
-            resetTranscript();
-          }
+        } else if (voiceTranscript || input) {
+          const finalText = voiceTranscript || input;
+          addMessage({ role: 'user', content: finalText, type: 'message' });
+          void processCommand(finalText);
+          setInput('');
+          resetTranscript();
         }
       } catch (err) {
-        console.error("Voice processing failed:", err);
+        console.error('Voice processing failed:', err);
         addMessage({
           role: 'assistant',
           content: "Sorry, I couldn't process your voice command. Please type your command below.",
-          type: 'message'
+          type: 'message',
         });
-        // Auto-focus text input on processing failure
         inputRef.current?.focus();
       } finally {
         setIsLoading(false);
       }
     } else {
-      // Clear input and start fresh recording
       setInput('');
       resetTranscript();
       await startRecording();
@@ -831,8 +826,6 @@ Ready to sign the transaction?`,
 
   return (
     <div className="flex flex-col h-[700px] bg-[#0B0E11] border border-white/10 rounded-3xl overflow-hidden shadow-2xl relative">
-
-      {/* 1. Header / Status Bar */}
       <div className="px-6 py-4 bg-white/[0.02] border-b border-white/5 flex justify-between items-center backdrop-blur-md">
         <div className="flex items-center gap-3">
           <div className="p-2 bg-blue-500/10 rounded-lg">
@@ -842,25 +835,27 @@ Ready to sign the transaction?`,
             <h3 className="text-sm font-bold text-white tracking-tight">SwapSmith AI</h3>
             <div className="flex items-center gap-1.5">
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-              <span className="text-[10px] text-emerald-500/80 font-bold uppercase tracking-widest">System Ready</span>
+              <span className="text-[10px] text-emerald-500/80 font-bold uppercase tracking-widest">
+                System Ready
+              </span>
             </div>
           </div>
         </div>
         <TrustIndicators confidence={currentConfidence} />
       </div>
 
-      {/* 2. Message Feed */}
       <div className="flex-1 overflow-y-auto p-6 space-y-8 scrollbar-thin scrollbar-thumb-white/10">
         {messages.map((msg, index) => (
-          <div key={index} className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'} animate-in fade-in slide-in-from-bottom-2`}>
+          <div
+            key={index}
+            className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'} animate-in fade-in slide-in-from-bottom-2`}
+          >
             <div className={`max-w-[85%] ${msg.role === 'user' ? 'order-1' : 'order-2'}`}>
-
               {msg.role === 'user' ? (
                 <div className="bg-blue-600 text-white px-5 py-3 rounded-2xl rounded-tr-none shadow-lg shadow-blue-600/20 text-sm font-medium">
                   {msg.content}
                 </div>
               ) : (
-
                 <div className="space-y-3">
                   <div className="bg-white/[0.04] border border-white/10 text-gray-200 px-5 py-4 rounded-2xl rounded-tl-none text-sm leading-relaxed backdrop-blur-sm">
                     {msg.type === 'message' && <div className="whitespace-pre-line">{msg.content}</div>}
@@ -871,9 +866,9 @@ Ready to sign the transaction?`,
                           <div className="bg-green-50 border border-green-200 rounded-lg p-3 mt-2">
                             <div className="flex items-center justify-between mb-2">
                               <span className="text-sm font-medium text-green-800">Payment Link:</span>
-                              <CopyButton 
-                                text={msg.data.url} 
-                                size="sm" 
+                              <CopyButton
+                                text={msg.data.url}
+                                size="sm"
                                 variant="ghost"
                                 toastMessage="Payment link copied!"
                                 className="text-green-600 hover:text-green-700"
@@ -882,9 +877,9 @@ Ready to sign the transaction?`,
                             <div className="bg-white p-2 rounded border text-xs font-mono break-all text-gray-600">
                               {msg.data.url}
                             </div>
-                            <a 
-                              href={msg.data.url} 
-                              target="_blank" 
+                            <a
+                              href={msg.data.url}
+                              target="_blank"
                               rel="noopener noreferrer"
                               className="inline-block mt-2 text-sm text-green-600 hover:text-green-700 hover:underline"
                             >
@@ -900,18 +895,24 @@ Ready to sign the transaction?`,
                         {msg.data?.portfolioItems && msg.data?.parsedCommand && (
                           <PortfolioSummary
                             items={msg.data.portfolioItems}
-                            onRetry={(failedItems) => handlePortfolioRetry(failedItems, msg.data!.parsedCommand!)}
+                            onRetry={(failedItems) =>
+                              handlePortfolioRetry(failedItems, msg.data!.parsedCommand!)
+                            }
                           />
                         )}
                       </div>
                     )}
-                    {msg.type === 'yield_info' && <div className="font-mono text-xs text-blue-300">{msg.content}</div>}
-
-                    {/* Inject your Custom Components (SwapConfirmation etc) here */}
-                    {msg.type === 'intent_confirmation' && <IntentConfirmation command={msg.data?.parsedCommand} onConfirm={handleIntentConfirm} />}
+                    {msg.type === 'yield_info' && (
+                      <div className="font-mono text-xs text-blue-300">{msg.content}</div>
+                    )}
+                    {msg.type === 'intent_confirmation' && (
+                      <IntentConfirmation
+                        command={msg.data?.parsedCommand}
+                        onConfirm={handleIntentConfirm}
+                      />
+                    )}
                     {msg.type === 'swap_confirmation' && msg.data?.quoteData && (
                       <div className="space-y-4">
-                        {/* Gas Fee Comparison */}
                         {msg.data?.quoteData?.depositNetwork && msg.data?.quoteData?.settleNetwork && (
                           <div className="mb-4">
                             <GasComparisonChart
@@ -939,37 +940,41 @@ Ready to sign the transaction?`,
                           confidence={msg.data.confidence}
                           onAmountChange={(newAmount) => {
                             const quoteData = msg.data?.quoteData;
-                            if (quoteData) {
-                              // Build a command object to re-execute swap
-                              const command: ParsedCommand = {
-                                success: true,
-                                intent: 'swap',
-                                fromAsset: quoteData.depositCoin,
-                                toAsset: quoteData.settleCoin,
-                                amount: parseFloat(newAmount),
-                                fromChain: quoteData.depositNetwork,
-                                toChain: quoteData.settleNetwork,
-                                confidence: msg.data?.confidence ?? 100,
-                                requiresConfirmation: false,
-                                settleAsset: quoteData.settleCoin,
-                                settleNetwork: quoteData.settleNetwork,
-                                settleAmount: parseFloat(quoteData.settleAmount),
-                                settleAddress: '',
-                                validationErrors: [],
-                                parsedMessage: `Updating swap amount to ${newAmount}`
-                              };
-                              executeSwap(command);
+                            const parsedAmount = Number.parseFloat(newAmount);
+                            if (!quoteData || !Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+                              return;
                             }
+                            const command: ParsedCommand = {
+                              success: true,
+                              intent: 'swap',
+                              fromAsset: quoteData.depositCoin,
+                              toAsset: quoteData.settleCoin,
+                              amount: parsedAmount,
+                              fromChain: quoteData.depositNetwork,
+                              toChain: quoteData.settleNetwork,
+                              confidence: msg.data?.confidence ?? 100,
+                              requiresConfirmation: false,
+                              settleAsset: quoteData.settleCoin,
+                              settleNetwork: quoteData.settleNetwork,
+                              settleAmount: Number.parseFloat(quoteData.settleAmount) || 0,
+                              settleAddress: '',
+                              validationErrors: [],
+                              parsedMessage: `Updating swap amount to ${newAmount}`,
+                            };
+                            void executeSwap(command);
                           }}
                         />
                       </div>
                     )}
-
                   </div>
                 </div>
               )}
 
-              <p className={`text-[10px] text-gray-500 mt-2 px-1 ${msg.role === 'user' ? 'text-right' : 'text-left'}`}>
+              <p
+                className={`text-[10px] text-gray-500 mt-2 px-1 ${
+                  msg.role === 'user' ? 'text-right' : 'text-left'
+                }`}
+              >
                 {formatTime(msg.timestamp)}
               </p>
             </div>
@@ -978,23 +983,28 @@ Ready to sign the transaction?`,
         <div ref={messagesEndRef} />
       </div>
 
-      {/* 3. Input Console */}
       <div className="p-6 bg-gradient-to-t from-[#0B0E11] via-[#0B0E11] to-transparent">
         <div className="relative group transition-all duration-300">
-          {/* Subtle glow effect on focus */}
           <div className="absolute -inset-0.5 bg-gradient-to-r from-blue-500/20 to-purple-500/20 rounded-2xl blur opacity-0 group-focus-within:opacity-100 transition duration-500" />
-
-          <div className={`relative flex items-center gap-3 border p-2 rounded-2xl group-focus-within:border-blue-500/50 transition-all ${
-            audioError ? 'bg-red-900/10 border-red-500/30' : 'bg-[#161A1E] border-white/10'
-          }`}>
+          <div
+            className={`relative flex items-center gap-3 border p-2 rounded-2xl group-focus-within:border-blue-500/50 transition-all ${
+              audioError ? 'bg-red-900/10 border-red-500/30' : 'bg-[#161A1E] border-white/10'
+            }`}
+          >
             <button
-              onClick={handleVoiceRecording}
-              disabled={!isAudioSupported || !!audioError}
+              type="button"
+              onClick={() => void handleVoiceRecording()}
+              disabled={!isAudioSupported || Boolean(audioError)}
               title={audioError ? `Voice input failed: ${audioError}` : 'Click to start voice recording'}
-              className={`p-3 rounded-xl transition-all ${!isAudioSupported ? 'bg-white/5 text-gray-600 cursor-not-allowed' :
-                audioError ? 'bg-red-500/30 text-red-400 cursor-not-allowed' :
-                isRecording ? 'bg-red-500 text-white animate-pulse shadow-lg shadow-red-500/40' : 'bg-white/5 text-gray-400 hover:bg-white/10'
-                }`}
+              className={`p-3 rounded-xl transition-all ${
+                !isAudioSupported
+                  ? 'bg-white/5 text-gray-600 cursor-not-allowed'
+                  : audioError
+                    ? 'bg-red-500/30 text-red-400 cursor-not-allowed'
+                    : isRecording
+                      ? 'bg-red-500 text-white animate-pulse shadow-lg shadow-red-500/40'
+                      : 'bg-white/5 text-gray-400 hover:bg-white/10'
+              }`}
             >
               {audioError ? (
                 <AlertCircle className="w-5 h-5" />
@@ -1011,21 +1021,23 @@ Ready to sign the transaction?`,
               value={isRecording && interimTranscript ? interimTranscript : input}
               onChange={(e) => {
                 setInput(e.target.value);
-                // Clear error when user starts typing as fallback
-                if (audioError && e.target.value.trim()) {
-                  clearError();
-                }
+                if (audioError && e.target.value.trim()) clearError();
               }}
               onKeyDown={(e) => e.key === 'Enter' && handleSend()}
-              placeholder={audioError ? "📝 Microphone failed - please type your command below" : isRecording ? "🎤 Listening..." : "Send a command (e.g., 'Swap 1 ETH to USDC')"}
-              className={`flex-1 bg-transparent border-none focus:ring-0 text-sm text-white placeholder:text-gray-500 placeholder:font-medium py-3 transition-all ${
-                audioError ? 'placeholder:text-red-400/70' : 'placeholder:text-gray-500'
-              }`}
+              placeholder={
+                audioError
+                  ? '📝 Microphone failed - please type your command below'
+                  : isRecording
+                    ? '🎤 Listening...'
+                    : "Send a command (e.g., 'Swap 1 ETH to USDC')"
+              }
+              className="flex-1 bg-transparent border-none focus:ring-0 text-sm text-white placeholder:text-gray-500 placeholder:font-medium py-3 transition-all"
               readOnly={isRecording && !audioError}
             />
 
             <div className="flex items-center gap-2 pr-2">
               <button
+                type="button"
                 onClick={handleSend}
                 disabled={isLoading || !input.trim()}
                 className="p-3 bg-blue-600 hover:bg-blue-500 disabled:opacity-20 text-white rounded-xl transition-all shadow-lg shadow-blue-600/20"
@@ -1035,17 +1047,22 @@ Ready to sign the transaction?`,
             </div>
           </div>
         </div>
-        {/* Voice Status & Error Indicators */}
+
         {isRecording && inputMethod && !audioError && (
           <div className="text-blue-400 text-xs mt-2 px-1 text-center font-medium animate-pulse">
-            🎤 {inputMethod === 'speech-api' ? 'Listening with speech recognition...' : 'Recording audio for transcription...'}
+            🎤{' '}
+            {inputMethod === 'speech-api'
+              ? 'Listening with speech recognition...'
+              : 'Recording audio for transcription...'}
             {retryCount > 0 && ` (Retry ${retryCount}/3)`}
           </div>
         )}
         {audioError && (
           <div className="text-red-400 text-xs mt-2 px-2 py-1.5 text-center font-medium bg-red-500/10 rounded-lg border border-red-500/20">
             ❌ Voice input failed: {audioError}
-            <div className="text-red-300/70 text-[10px] mt-1">Click the microphone button again to retry, or type your command below.</div>
+            <div className="text-red-300/70 text-[10px] mt-1">
+              Click the microphone button again to retry, or type your command below.
+            </div>
           </div>
         )}
         {!isAudioSupported && (
@@ -1059,7 +1076,6 @@ Ready to sign the transaction?`,
           </div>
         )}
 
-        {/* Footer Warning */}
         {!isConnected && (
           <div className="flex justify-center mt-4">
             <div className="px-3 py-1 rounded-full bg-amber-500/10 border border-amber-500/20">
@@ -1070,6 +1086,6 @@ Ready to sign the transaction?`,
           </div>
         )}
       </div>
-    </div >
+    </div>
   );
 }

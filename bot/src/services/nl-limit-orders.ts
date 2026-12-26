@@ -1,4 +1,4 @@
-import { ParsedCommand } from './parseUserCommand';
+import type { ParsedCommand } from './parseUserCommand';
 
 export interface LimitOrderNLConfig {
   asset: string;
@@ -16,26 +16,44 @@ const LIMIT_ORDER_PATTERNS = [
 ];
 
 const SCALING_SUFFIXES: Record<string, number> = { k: 1000, m: 1_000_000 };
-const RESERVED_WORDS = new Set(['PRICE', 'IF', 'WHEN', 'IS', 'ABOVE', 'BELOW', 'HITS', 'DROPS', 'RISES']);
+const RESERVED_WORDS = new Set([
+  'PRICE',
+  'IF',
+  'WHEN',
+  'IS',
+  'ABOVE',
+  'BELOW',
+  'HITS',
+  'DROPS',
+  'RISES',
+  'BUY',
+  'SELL',
+  'CONVERT',
+  'SWAP',
+]);
 
 function parseScaledPrice(rawPrice: string): number {
   const cleaned = rawPrice.toLowerCase().replace(/[^0-9.km]/g, '');
-  if (!cleaned) return NaN;
+  if (!cleaned) return Number.NaN;
   const suffix = cleaned.slice(-1);
   const hasSuffix = Object.prototype.hasOwnProperty.call(SCALING_SUFFIXES, suffix);
   const numericPart = hasSuffix ? cleaned.slice(0, -1) : cleaned;
-  const base = parseFloat(numericPart);
-  if (!Number.isFinite(base) || base <= 0) return NaN;
+  const base = Number.parseFloat(numericPart);
+  if (!Number.isFinite(base) || base <= 0) return Number.NaN;
   return hasSuffix ? base * SCALING_SUFFIXES[suffix]! : base;
 }
 
 export function detectLimitOrder(input: string): Partial<ParsedCommand> | null {
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+
   for (const pattern of LIMIT_ORDER_PATTERNS) {
-    const match = input.match(pattern);
+    const match = trimmed.match(pattern);
     if (!match) continue;
 
     const config: Partial<ParsedCommand> = { intent: 'limit_order' };
     const action = match[1]?.toLowerCase();
+    const hasAction = Boolean(action && /^(buy|sell|convert|swap)$/.test(action));
     const asset = match[2]?.toUpperCase();
     const conditionWord = match[3] || match[5] || match[6];
     const priceStr = match[4] || match[7];
@@ -56,8 +74,12 @@ export function detectLimitOrder(input: string): Partial<ParsedCommand> | null {
 
     if (asset && !RESERVED_WORDS.has(asset)) {
       config.fromAsset = asset;
-      if (action && /^(buy|sell|convert|swap)$/i.test(action)) {
-        const assetAfterAction = input.match(new RegExp(`\\b${action}\\s+([A-Z]{2,10})\\b`, 'i'));
+      if (hasAction) {
+        // Check the action first so we only inspect the ticker immediately following the verb.
+        const escapedAction = action!.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const assetAfterAction = trimmed.match(
+          new RegExp(`\\b${escapedAction}\\s+([A-Z]{2,10})\\b`, 'i')
+        );
         const candidateTo = assetAfterAction?.[1]?.toUpperCase();
         if (candidateTo && !RESERVED_WORDS.has(candidateTo) && candidateTo !== asset) {
           config.toAsset = candidateTo;
@@ -69,5 +91,6 @@ export function detectLimitOrder(input: string): Partial<ParsedCommand> | null {
       return config;
     }
   }
+
   return null;
 }

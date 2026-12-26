@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState } from 'react'
 import {
   Clock,
   Shield,
@@ -10,44 +10,44 @@ import {
   TrendingUp,
   DollarSign,
   Zap,
-} from 'lucide-react';
+} from 'lucide-react'
 
 interface BridgeQuote {
-  bridge: string;
-  displayName: string;
-  fromChain: string;
-  toChain: string;
-  fromToken: string;
-  toToken: string;
-  fromAmount: string;
-  toAmount: string;
-  rate: string;
-  gasFee: string;
-  bridgeFee: string;
-  totalFee: string;
-  estimatedTime: { min: number; max: number };
-  instant: boolean;
-  confidence: number;
-  depositAddress?: string;
+  bridge: string
+  displayName: string
+  fromChain: string
+  toChain: string
+  fromToken: string
+  toToken: string
+  fromAmount: string
+  toAmount: string
+  rate: string
+  gasFee: string
+  bridgeFee: string
+  totalFee: string
+  estimatedTime: { min: number; max: number }
+  instant: boolean
+  confidence: number
+  depositAddress?: string
 }
 
 interface BridgeComparisonProps {
-  quotes: BridgeQuote[];
-  recommendedQuote?: BridgeQuote;
-  isLoading?: boolean;
-  error?: string | null;
-  onSelectBridge?: (quote: BridgeQuote) => void;
-  selectedBridge?: string;
-  showDetails?: boolean;
-  compact?: boolean;
+  quotes: BridgeQuote[]
+  recommendedQuote?: BridgeQuote
+  isLoading?: boolean
+  error?: string | null
+  onSelectBridge?: (quote: BridgeQuote) => void
+  selectedBridge?: string
+  showDetails?: boolean
+  compact?: boolean
 }
 
-type SortOption = 'output' | 'fee' | 'time' | 'reliability';
-type FilterOption = 'all' | 'instant' | 'reliable';
+type SortOption = 'output' | 'fee' | 'time' | 'reliability'
+type FilterOption = 'all' | 'instant' | 'reliable'
 
 function toNum(val: string | number | undefined, fallback = 0): number {
-  const n = typeof val === 'number' ? val : Number(val);
-  return Number.isFinite(n) ? n : fallback;
+  const n = typeof val === 'number' ? val : Number(val)
+  return Number.isFinite(n) ? n : fallback
 }
 
 export default function BridgeComparison({
@@ -60,9 +60,9 @@ export default function BridgeComparison({
   showDetails = true,
   compact = false,
 }: BridgeComparisonProps) {
-  const [sortBy, setSortBy] = useState<SortOption>('output');
-  const [filterBy, setFilterBy] = useState<FilterOption>('all');
-  const [expandedBridge, setExpandedBridge] = useState<string | null>(null);
+  const [sortBy, setSortBy] = useState<SortOption>('output')
+  const [filterBy, setFilterBy] = useState<FilterOption>('all')
+  const [expandedBridge, setExpandedBridge] = useState<string | null>(null)
 
   if (isLoading) {
     return (
@@ -72,7 +72,7 @@ export default function BridgeComparison({
           <span className="text-gray-600 dark:text-gray-400">Loading bridge quotes...</span>
         </div>
       </div>
-    );
+    )
   }
 
   if (error) {
@@ -83,7 +83,7 @@ export default function BridgeComparison({
           <span>Error loading quotes: {error}</span>
         </div>
       </div>
-    );
+    )
   }
 
   if (quotes.length === 0) {
@@ -94,33 +94,33 @@ export default function BridgeComparison({
           <span>No bridge quotes available for this route</span>
         </div>
       </div>
-    );
+    )
   }
 
   const filteredQuotes = quotes
     .filter((q) => {
-      if (filterBy === 'instant') return q.instant;
-      if (filterBy === 'reliable') return q.confidence >= 90;
-      return true;
+      if (filterBy === 'instant') return q.instant
+      if (filterBy === 'reliable') return q.confidence >= 90
+      return true
     })
     .sort((a, b) => {
       switch (sortBy) {
         case 'output':
-          return toNum(b.toAmount) - toNum(a.toAmount);
+          return toNum(b.toAmount) - toNum(a.toAmount)
         case 'fee':
-          return toNum(a.totalFee) - toNum(b.totalFee);
+          return toNum(a.totalFee) - toNum(b.totalFee)
         case 'time':
-          return (a.estimatedTime?.max ?? 60) - (b.estimatedTime?.max ?? 60);
+          return (a.estimatedTime?.max ?? 60) - (b.estimatedTime?.max ?? 60)
         case 'reliability':
-          return b.confidence - a.confidence;
+          return b.confidence - a.confidence
         default:
-          return 0;
+          return 0
       }
-    });
+    })
 
-  const bestOutput = Math.max(...quotes.map((q) => toNum(q.toAmount)));
-  const bestTime = Math.min(...quotes.map((q) => q.estimatedTime?.max ?? 60));
-  const bestReliability = Math.max(...quotes.map((q) => q.confidence));
+  const bestOutput = Math.max(...quotes.map((q) => toNum(q.toAmount)))
+  const bestTime = Math.min(...quotes.map((q) => q.estimatedTime?.max ?? 60))
+  const bestReliability = Math.max(...quotes.map((q) => q.confidence))
 
   return (
     <div className="bg-white dark:bg-gray-800 rounded-lg border border-gray-200 dark:border-gray-700 overflow-hidden">
@@ -159,15 +159,16 @@ export default function BridgeComparison({
       </div>
 
       <div className="divide-y divide-gray-200 dark:divide-gray-700">
-        {filteredQuotes.map((quote) => {
-          const isRecommended = recommendedQuote?.bridge === quote.bridge;
-          const isSelected = selectedBridge === quote.bridge;
-          const isExpanded = expandedBridge === quote.bridge;
-          const outNum = toNum(quote.toAmount);
+        {filteredQuotes.map((quote, idx) => {
+          const quoteKey = `${quote.bridge}-${quote.fromChain}-${quote.toChain}-${idx}`
+          const isRecommended = recommendedQuote?.bridge === quote.bridge
+          const isSelected = selectedBridge === quote.bridge
+          const isExpanded = expandedBridge === quoteKey
+          const outNum = toNum(quote.toAmount)
 
           return (
             <div
-              key={quote.bridge}
+              key={quoteKey}
               className={`transition-colors ${
                 isSelected
                   ? 'bg-blue-50 dark:bg-blue-900/20'
@@ -178,7 +179,7 @@ export default function BridgeComparison({
             >
               <div
                 className="p-4 cursor-pointer"
-                onClick={() => setExpandedBridge(isExpanded ? null : quote.bridge)}
+                onClick={() => setExpandedBridge(isExpanded ? null : quoteKey)}
               >
                 <div className="flex items-center justify-between gap-4">
                   <div className="flex items-center gap-3">
@@ -247,8 +248,8 @@ export default function BridgeComparison({
                   <button
                     type="button"
                     onClick={(e) => {
-                      e.stopPropagation();
-                      onSelectBridge?.(quote);
+                      e.stopPropagation()
+                      onSelectBridge?.(quote)
                     }}
                     className={`px-4 py-2 rounded-lg font-medium text-sm transition-colors ${
                       isSelected
@@ -335,7 +336,7 @@ export default function BridgeComparison({
                 </div>
               )}
             </div>
-          );
+          )
         })}
       </div>
 
@@ -364,5 +365,5 @@ export default function BridgeComparison({
         </div>
       )}
     </div>
-  );
+  )
 }

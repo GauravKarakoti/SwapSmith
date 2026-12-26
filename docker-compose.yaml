@@ -35,7 +35,6 @@ services:
       - NODE_ENV=production
       - PORT=3000
       - DATABASE_URL=postgres://postgres:postgres@db:5432/swapsmith
-      - SIDESHIFT_CLIENT_IP=127.0.0.1
     secrets:
       - bot_token
       - groq_api_key

@@ -5,8 +5,12 @@ import { db, priceAlerts, type PriceAlert, type User } from '../services/databas
 import logger from '../services/logger';
 import { batchLoadUsersByIds } from '../utils/dataLoader';
 
-const parsedInterval = parseInt(process.env.PRICE_ALERT_CHECK_INTERVAL_MS ?? '60000', 10);
-const CHECK_INTERVAL_MS = Number.isFinite(parsedInterval) && parsedInterval > 0 ? parsedInterval : 60000;
+const parsedInterval = Number.parseInt(
+  process.env['PRICE_ALERT_CHECK_INTERVAL_MS'] ?? '60000',
+  10
+);
+const CHECK_INTERVAL_MS =
+  Number.isFinite(parsedInterval) && parsedInterval > 0 ? parsedInterval : 60000;
 
 const ASSET_ID_MAP: Record<string, string> = {
   BTC: 'bitcoin',
@@ -40,18 +44,19 @@ const ASSET_ID_MAP: Record<string, string> = {
 export class PriceAlertWorker {
   private intervalId: NodeJS.Timeout | null = null;
   private isRunning = false;
+  private isChecking = false;
   private bot: Telegraf | null = null;
 
-  public async start(bot: Telegraf) {
+  public start(bot: Telegraf) {
     if (this.isRunning) return;
     this.isRunning = true;
     this.bot = bot;
 
     logger.info('🚀 Starting Price Alert Worker...');
-    this.checkAlerts();
+    void this.checkAlerts();
 
     this.intervalId = setInterval(() => {
-      this.checkAlerts();
+      void this.checkAlerts();
     }, CHECK_INTERVAL_MS);
   }
 
@@ -61,10 +66,14 @@ export class PriceAlertWorker {
       this.intervalId = null;
     }
     this.isRunning = false;
+    this.bot = null;
     logger.info('🛑 Price Alert Worker stopped.');
   }
 
   private async checkAlerts() {
+    if (this.isChecking) return;
+    this.isChecking = true;
+
     try {
       const activeAlerts: PriceAlert[] = await db
         .select()
@@ -89,7 +98,7 @@ export class PriceAlertWorker {
           continue;
         }
 
-        const targetPrice = parseFloat(alert.targetPrice.toString());
+        const targetPrice = Number.parseFloat(alert.targetPrice.toString());
         if (!Number.isFinite(targetPrice)) continue;
 
         if (this.isConditionMet(alert.condition, currentPrice, targetPrice)) {
@@ -117,6 +126,8 @@ export class PriceAlertWorker {
       }
     } catch (error) {
       logger.error('❌ Error in Price Alert Worker loop:', error);
+    } finally {
+      this.isChecking = false;
     }
   }
 
@@ -154,7 +165,10 @@ export class PriceAlertWorker {
       if (axios.isAxiosError(error) && error.response?.status === 429) {
         logger.warn('⏳ CoinGecko rate limit hit, skipping this check cycle.');
       } else {
-        logger.error('❌ Failed to fetch prices from CoinGecko:', error instanceof Error ? error.message : String(error));
+        logger.error(
+          '❌ Failed to fetch prices from CoinGecko:',
+          error instanceof Error ? error.message : String(error)
+        );
       }
     }
 
@@ -168,11 +182,10 @@ export class PriceAlertWorker {
   }
 
   private async triggerAlert(alert: PriceAlert, currentPrice: number, user?: User) {
-    const targetPrice = parseFloat(alert.targetPrice.toString());
+    const targetPrice = Number.parseFloat(alert.targetPrice.toString());
     const conditionText = alert.condition === 'gt' ? 'above' : 'below';
 
     try {
-      // Atomic conditional update so concurrent ticks never send duplicate alerts
       const updated = await db
         .update(priceAlerts)
         .set({ isActive: false, triggeredAt: new Date() })
@@ -183,7 +196,9 @@ export class PriceAlertWorker {
         return;
       }
 
-      logger.info(`⚡ Alert triggered for ${alert.coin}: Price is $${currentPrice}, target was ${conditionText} $${targetPrice}`);
+      logger.info(
+        `⚡ Alert triggered for ${alert.coin}: Price is $${currentPrice}, target was ${conditionText} $${targetPrice}`
+      );
 
       const telegramId = alert.telegramId || user?.telegramId;
 
@@ -196,7 +211,9 @@ export class PriceAlertWorker {
           `Network: ${alert.network}`;
 
         try {
-          await this.bot.telegram.sendMessage(Number(telegramId), message, { parse_mode: 'Markdown' });
+          await this.bot.telegram.sendMessage(Number(telegramId), message, {
+            parse_mode: 'Markdown',
+          });
           logger.info(`✅ Notification sent for alert ${alert.id}`);
         } catch (err) {
           logger.error('Failed to send Telegram notification:', err);

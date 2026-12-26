@@ -1,7 +1,7 @@
 'use client'
 
 import { ThemeProvider } from '@/contexts/ThemeContext'
-import { useEffect } from 'react'
+import { useEffect, useRef } from 'react'
 import { initializeRewards } from '@/lib/rewards-service'
 import { useAuth } from '@/hooks/useAuth'
 import GlobalPromoAdProvider from '@/components/GlobalPromoAdProvider'
@@ -10,26 +10,20 @@ import Web3Provider from './Web3Provider'
 import { Toaster } from 'react-hot-toast'
 import RewardToast from '@/components/RewardToast'
 
-
-/**
- * Component to track page visits on every route change
- */
 function PageTrackingInitializer() {
   usePageTracking()
   return null
 }
 
-/**
- * Component to track daily login rewards
- */
 function RewardsInitializer() {
   const { user } = useAuth()
+  const initializedUidRef = useRef<string | null>(null)
 
   useEffect(() => {
-    if (user) {
-      initializeRewards()
-    }
-  }, [user])
+    if (!user?.uid || initializedUidRef.current === user.uid) return
+    initializedUidRef.current = user.uid
+    void initializeRewards()
+  }, [user?.uid])
 
   return null
 }
