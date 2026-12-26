@@ -1,20 +1,15 @@
-/**
- * Bridge Comparison Component
- * Displays and compares quotes from multiple bridge protocols
- */
-
 import { useState } from 'react';
-import { 
-  Clock, 
-  Shield, 
-  ChevronDown, 
-  CheckCircle, 
+import {
+  Clock,
+  Shield,
+  ChevronDown,
+  CheckCircle,
   AlertCircle,
   Loader2,
   Info,
   TrendingUp,
   DollarSign,
-  Zap 
+  Zap,
 } from 'lucide-react';
 
 interface BridgeQuote {
@@ -30,10 +25,7 @@ interface BridgeQuote {
   gasFee: string;
   bridgeFee: string;
   totalFee: string;
-  estimatedTime: {
-    min: number;
-    max: number;
-  };
+  estimatedTime: { min: number; max: number };
   instant: boolean;
   confidence: number;
   depositAddress?: string;
@@ -53,6 +45,11 @@ interface BridgeComparisonProps {
 type SortOption = 'output' | 'fee' | 'time' | 'reliability';
 type FilterOption = 'all' | 'instant' | 'reliable';
 
+function toNum(val: string | number | undefined, fallback = 0): number {
+  const n = typeof val === 'number' ? val : Number(val);
+  return Number.isFinite(n) ? n : fallback;
+}
+
 export default function BridgeComparison({
   quotes,
   recommendedQuote,
@@ -66,33 +63,6 @@ export default function BridgeComparison({
   const [sortBy, setSortBy] = useState<SortOption>('output');
   const [filterBy, setFilterBy] = useState<FilterOption>('all');
   const [expandedBridge, setExpandedBridge] = useState<string | null>(null);
-
-  // Filter and sort quotes
-  const filteredQuotes = quotes
-    .filter(q => {
-      if (filterBy === 'instant') return q.instant;
-      if (filterBy === 'reliable') return q.confidence >= 90;
-      return true;
-    })
-    .sort((a, b) => {
-      switch (sortBy) {
-        case 'output':
-          return Number(b.toAmount) - Number(a.toAmount);
-        case 'fee':
-          return Number(a.totalFee || '0') - Number(b.totalFee || '0');
-        case 'time':
-          return (a.estimatedTime?.max || 60) - (b.estimatedTime?.max || 60);
-        case 'reliability':
-          return b.confidence - a.confidence;
-        default:
-          return 0;
-      }
-    });
-
-  // Get best values for highlighting
-  const bestOutput = Math.max(...quotes.map(q => Number(q.toAmount)));
-  const bestTime = Math.min(...quotes.map(q => q.estimatedTime?.max || 60));
-  const bestReliability = Math.max(...quotes.map(q => q.confidence));
 
   if (isLoading) {
     return (
@@ -127,9 +97,33 @@ export default function BridgeComparison({
     );
   }
 
+  const filteredQuotes = quotes
+    .filter((q) => {
+      if (filterBy === 'instant') return q.instant;
+      if (filterBy === 'reliable') return q.confidence >= 90;
+      return true;
+    })
+    .sort((a, b) => {
+      switch (sortBy) {
+        case 'output':
+          return toNum(b.toAmount) - toNum(a.toAmount);
+        case 'fee':
+          return toNum(a.totalFee) - toNum(b.totalFee);
+        case 'time':
+          return (a.estimatedTime?.max ?? 60) - (b.estimatedTime?.max ?? 60);
+        case 'reliability':
+          return b.confidence - a.confidence;
+        default:
+          return 0;
+      }
+    });
+
+  const bestOutput = Math.max(...quotes.map((q) => toNum(q.toAmount)));
+  const bestTime = Math.min(...quotes.map((q) => q.estimatedTime?.max ?? 60));
+  const bestReliability = Math.max(...quotes.map((q) => q.confidence));
+
   return (
     <div className="bg-white dark:bg-gray-800 rounded-lg border border-gray-200 dark:border-gray-700 overflow-hidden">
-      {/* Header */}
       <div className="p-4 border-b border-gray-200 dark:border-gray-700">
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
           <h3 className="font-semibold text-gray-900 dark:text-white">
@@ -138,9 +132,8 @@ export default function BridgeComparison({
               ({filteredQuotes.length} routes)
             </span>
           </h3>
-          
+
           <div className="flex gap-2">
-            {/* Filter */}
             <select
               value={filterBy}
               onChange={(e) => setFilterBy(e.target.value as FilterOption)}
@@ -151,7 +144,6 @@ export default function BridgeComparison({
               <option value="reliable">High Reliability</option>
             </select>
 
-            {/* Sort */}
             <select
               value={sortBy}
               onChange={(e) => setSortBy(e.target.value as SortOption)}
@@ -166,37 +158,37 @@ export default function BridgeComparison({
         </div>
       </div>
 
-      {/* Quote List */}
       <div className="divide-y divide-gray-200 dark:divide-gray-700">
         {filteredQuotes.map((quote) => {
           const isRecommended = recommendedQuote?.bridge === quote.bridge;
           const isSelected = selectedBridge === quote.bridge;
           const isExpanded = expandedBridge === quote.bridge;
-          
+          const outNum = toNum(quote.toAmount);
+
           return (
             <div
               key={quote.bridge}
               className={`transition-colors ${
-                isSelected 
-                  ? 'bg-blue-50 dark:bg-blue-900/20' 
-                  : isRecommended 
+                isSelected
+                  ? 'bg-blue-50 dark:bg-blue-900/20'
+                  : isRecommended
                     ? 'bg-green-50 dark:bg-green-900/20'
                     : 'hover:bg-gray-50 dark:hover:bg-gray-700/50'
               }`}
             >
-              {/* Main Row */}
-              <div 
+              <div
                 className="p-4 cursor-pointer"
                 onClick={() => setExpandedBridge(isExpanded ? null : quote.bridge)}
               >
                 <div className="flex items-center justify-between gap-4">
-                  {/* Bridge Info */}
                   <div className="flex items-center gap-3">
-                    <div className={`w-10 h-10 rounded-full flex items-center justify-center text-sm font-bold ${
-                      isRecommended 
-                        ? 'bg-green-100 dark:bg-green-900 text-green-600 dark:text-green-400'
-                        : 'bg-gray-100 dark:bg-gray-700 text-gray-600 dark:text-gray-300'
-                    }`}>
+                    <div
+                      className={`w-10 h-10 rounded-full flex items-center justify-center text-sm font-bold ${
+                        isRecommended
+                          ? 'bg-green-100 dark:bg-green-900 text-green-600 dark:text-green-400'
+                          : 'bg-gray-100 dark:bg-gray-700 text-gray-600 dark:text-gray-300'
+                      }`}
+                    >
                       {quote.displayName.charAt(0)}
                     </div>
                     <div>
@@ -217,12 +209,11 @@ export default function BridgeComparison({
                     </div>
                   </div>
 
-                  {/* Output Amount */}
                   <div className="text-right">
                     <div className="font-semibold text-gray-900 dark:text-white">
-                      {Number(quote.toAmount).toFixed(6)} {quote.toToken}
+                      {outNum.toFixed(6)} {quote.toToken}
                     </div>
-                    {Number(quote.toAmount) === bestOutput && (
+                    {outNum === bestOutput && (
                       <div className="text-xs text-green-600 dark:text-green-400 flex items-center gap-1 justify-end">
                         <TrendingUp className="w-3 h-3" />
                         Best
@@ -230,11 +221,10 @@ export default function BridgeComparison({
                     )}
                   </div>
 
-                  {/* Time & Reliability */}
                   <div className="hidden md:flex items-center gap-4 text-sm text-gray-500 dark:text-gray-400">
                     <div className="flex items-center gap-1">
                       <Clock className="w-4 h-4" />
-                      <span>{quote.estimatedTime?.max || 60}min</span>
+                      <span>{quote.estimatedTime?.max ?? 60}min</span>
                       {quote.estimatedTime?.max === bestTime && (
                         <span className="text-green-600 dark:text-green-400">• Fastest</span>
                       )}
@@ -254,8 +244,8 @@ export default function BridgeComparison({
                     )}
                   </div>
 
-                  {/* Action Button */}
                   <button
+                    type="button"
                     onClick={(e) => {
                       e.stopPropagation();
                       onSelectBridge?.(quote);
@@ -269,12 +259,14 @@ export default function BridgeComparison({
                     {isSelected ? 'Selected' : 'Select'}
                   </button>
 
-                  {/* Expand Icon */}
-                  <ChevronDown className={`w-5 h-5 text-gray-400 transition-transform ${isExpanded ? 'rotate-180' : ''}`} />
+                  <ChevronDown
+                    className={`w-5 h-5 text-gray-400 transition-transform ${
+                      isExpanded ? 'rotate-180' : ''
+                    }`}
+                  />
                 </div>
               </div>
 
-              {/* Expanded Details */}
               {isExpanded && showDetails && (
                 <div className="px-4 pb-4 border-t border-gray-200 dark:border-gray-700 bg-white/50 dark:bg-gray-800/50">
                   <div className="pt-4 grid grid-cols-2 md:grid-cols-4 gap-4">
@@ -299,9 +291,7 @@ export default function BridgeComparison({
                     <div>
                       <div className="text-xs text-gray-500 dark:text-gray-400 mb-1">Total Fees</div>
                       <div className="font-medium text-gray-900 dark:text-white">
-                        {Number(quote.totalFee || '0') > 0 
-                          ? `$${quote.totalFee}` 
-                          : 'Included'}
+                        {toNum(quote.totalFee) > 0 ? `$${quote.totalFee}` : 'Included'}
                       </div>
                     </div>
                     <div>
@@ -317,7 +307,9 @@ export default function BridgeComparison({
                       </div>
                     </div>
                     <div>
-                      <div className="text-xs text-gray-500 dark:text-gray-400 mb-1">Execution Time</div>
+                      <div className="text-xs text-gray-500 dark:text-gray-400 mb-1">
+                        Execution Time
+                      </div>
                       <div className="font-medium text-gray-900 dark:text-white">
                         {quote.estimatedTime?.min}-{quote.estimatedTime?.max} min
                       </div>
@@ -332,7 +324,9 @@ export default function BridgeComparison({
 
                   {quote.depositAddress && (
                     <div className="mt-4 p-3 bg-gray-100 dark:bg-gray-700 rounded-lg">
-                      <div className="text-xs text-gray-500 dark:text-gray-400 mb-1">Deposit Address</div>
+                      <div className="text-xs text-gray-500 dark:text-gray-400 mb-1">
+                        Deposit Address
+                      </div>
                       <div className="font-mono text-sm text-gray-900 dark:text-white break-all">
                         {quote.depositAddress}
                       </div>
@@ -345,20 +339,25 @@ export default function BridgeComparison({
         })}
       </div>
 
-      {/* Footer Stats */}
       {!compact && (
         <div className="p-4 border-t border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900/50">
           <div className="flex flex-wrap gap-4 text-sm">
             <div className="flex items-center gap-2">
               <DollarSign className="w-4 h-4 text-green-600" />
               <span className="text-gray-600 dark:text-gray-400">
-                Best Output: <span className="font-medium text-gray-900 dark:text-white">{bestOutput.toFixed(6)}</span>
+                Best Output:{' '}
+                <span className="font-medium text-gray-900 dark:text-white">
+                  {bestOutput.toFixed(6)}
+                </span>
               </span>
             </div>
             <div className="flex items-center gap-2">
               <Shield className="w-4 h-4 text-purple-600" />
               <span className="text-gray-600 dark:text-gray-400">
-                Most Reliable: <span className="font-medium text-gray-900 dark:text-white">{bestReliability}%</span>
+                Most Reliable:{' '}
+                <span className="font-medium text-gray-900 dark:text-white">
+                  {bestReliability}%
+                </span>
               </span>
             </div>
           </div>

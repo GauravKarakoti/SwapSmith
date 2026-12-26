@@ -92,11 +92,10 @@ contract RewardToken is ERC20, ERC20Permit, ERC20Burnable, Ownable2Step {
         _transfer(owner(), user, amount);
         uint256 newBalance = previousBalance + amount;
 
-        // Emit events so the backend can sync the Drizzle user 'plan' enum
-        if (previousBalance < PREMIUM_TIER_THRESHOLD && newBalance >= PREMIUM_TIER_THRESHOLD) {
-            emit TierUpgraded(user, "premium");
-        } else if (previousBalance < PRO_TIER_THRESHOLD && newBalance >= PRO_TIER_THRESHOLD) {
+        if (previousBalance < PRO_TIER_THRESHOLD && newBalance >= PRO_TIER_THRESHOLD) {
             emit TierUpgraded(user, "pro");
+        } else if (previousBalance < PREMIUM_TIER_THRESHOLD && newBalance >= PREMIUM_TIER_THRESHOLD) {
+            emit TierUpgraded(user, "premium");
         }
 
         emit UserRewarded(user, amount);

@@ -1,22 +1,36 @@
 import useSWR from 'swr';
 
-interface AgentReputation {
+export interface AgentReputation {
+  score: number;
   totalSwaps: number;
-  successRate: number;
-  successCount: number;
+  successfulSwaps: number;
+  label: string;
 }
 
-const fetcher = (url: string) => fetch(url).then((res) => res.json()).then(data => data.data);
+const fetcher = async (url: string): Promise<AgentReputation> => {
+  const res = await fetch(url);
+  if (!res.ok) {
+    throw new Error(`Failed to load agent reputation (${res.status})`);
+  }
+  const json = await res.json();
+  return json.data;
+};
 
 export function useAgentReputation() {
-  const { data, error, isLoading } = useSWR<AgentReputation>('/api/agent-reputation', fetcher, {
-    refreshInterval: 60000, // Refresh every minute
-    revalidateOnFocus: false,
-  });
+  const { data, error, isLoading, mutate } = useSWR<AgentReputation>(
+    '/api/agent/reputation',
+    fetcher,
+    {
+      refreshInterval: 60000,
+      revalidateOnFocus: false,
+    }
+  );
 
   return {
     reputation: data,
     isLoading,
-    isError: error,
+    isError: Boolean(error),
+    error,
+    refresh: mutate,
   };
 }

@@ -1,131 +1,157 @@
 import { ethers } from 'ethers';
-import logger from './logger';
 import dotenv from 'dotenv';
+import logger from './logger';
+
 dotenv.config();
 
-// Minimal ABI representing the functions we need to call in AgentReputation.sol
 const RepABI = [
-    "function recordSwap(address agent, bool success) external",
-    "function getReputation(address agent) external view returns (uint256 totalSwaps, uint256 successSwaps)",
+  'function recordSwap(address agent, bool success) external',
+  'function batchRecordSwaps(address[] calldata agents, bool[] calldata successes) external',
+  'function slashAgent(address agent) external',
+  'function getReputation(address agent) external view returns (uint64 totalSwaps, uint64 successSwaps, uint64 slashCount)',
 ];
 
+export interface AgentReputationStats {
+  total: number;
+  success: number;
+  slashes: number;
+  score: string;
+}
+
 class ReputationService {
-    private provider: ethers.Provider | null = null;
-    private wallet: ethers.Wallet | null = null;
-    private contract: ethers.Contract | null = null;
-    private isConfigured = false;
+  private provider: ethers.Provider | null = null;
+  private wallet: ethers.Wallet | null = null;
+  private contract: ethers.Contract | null = null;
+  private isConfigured = false;
 
-    constructor() {
-        this.init();
+  constructor() {
+    this.init();
+  }
+
+  private init() {
+    const address = process.env['REPUTATION_CONTRACT_ADDRESS'];
+    const rpcUrl = process.env['SEPOLIA_RPC_URL'];
+    const privateKey = process.env['REPUTATION_OWNER_PRIVATE_KEY'];
+
+    if (!address || !rpcUrl || !privateKey) {
+      logger.warn('[ReputationService] Missing configuration. On-chain reputation logging is disabled.', {
+        hasAddress: !!address,
+        hasRpc: !!rpcUrl,
+        hasKey: !!privateKey,
+      });
+      return;
     }
 
-    private init() {
-        // Only attempt setup if the contract address is provided
-        const address = process.env['REPUTATION_CONTRACT_ADDRESS'];
-        // We expect the bot to have a private key in the environment to make the tx
-        // If we have a dedicated REPUTATION_OWNER_PRIVATE_KEY we use it. 
-        // Otherwise fallback to something else, but here we require REPUTATION_OWNER_PRIVATE_KEY
-        const rpcUrl = process.env['SEPOLIA_RPC_URL'];
-        const privateKey = process.env['REPUTATION_OWNER_PRIVATE_KEY']; // The wallet possessing ownership
+    try {
+      this.provider = new ethers.JsonRpcProvider(rpcUrl);
+      this.wallet = new ethers.Wallet(privateKey, this.provider);
+      this.contract = new ethers.Contract(address, RepABI, this.wallet);
+      this.isConfigured = true;
 
-        if (!address || !rpcUrl || !privateKey) {
-            logger.warn('[ReputationService] Missing configuration. On-chain reputation logging is disabled.', {
-                hasAddress: !!address,
-                hasRpc: !!rpcUrl,
-                hasKey: !!privateKey
-            });
-            return;
-        }
+      logger.info('[ReputationService] Initialized on-chain connection', {
+        address,
+        wallet: this.wallet.address,
+      });
+    } catch (error) {
+      logger.error(
+        '[ReputationService] Failed to initialize ethers objects',
+        error instanceof Error ? error : new Error(String(error))
+      );
+    }
+  }
 
-        try {
-            this.provider = new ethers.JsonRpcProvider(rpcUrl);
-            this.wallet = new ethers.Wallet(privateKey, this.provider);
-            this.contract = new ethers.Contract(address, RepABI, this.wallet);
-            this.isConfigured = true;
-
-            logger.info('[ReputationService] Successfully initialized on-chain connection', {
-                address,
-                wallet: this.wallet.address,
-            });
-
-        } catch (e) {
-            logger.error('[ReputationService] Failed to initialize ethers objects', e instanceof Error ? e : new Error(String(e)));
-        }
+  public async recordSwapOutcome(agent: string, success: boolean): Promise<string | null> {
+    if (!this.isConfigured || !this.contract) {
+      logger.debug('[ReputationService] Ignoring recordSwapOutcome (not configured)');
+      return null;
     }
 
-    /**
-     * Submits an on-chain transaction to record the outcome of a swap executed by an agent.
-     * @param agent Address of the bot or agent completing the swap
-     * @param success Boolean indicating swap success (true) or failure/refund (false)
-     */
-    public async recordSwapOutcome(agent: string, success: boolean): Promise<void> {
-        if (!this.isConfigured || !this.contract) {
-            logger.debug('[ReputationService] Ignoring recordSwapOutcome (not configured)');
-            return;
-        }
-
-        try {
-            // Broadcast tx
-            logger.info(`[ReputationService] Recording swap outcome for agent ${agent} (success=${success})...`);
-            const tx = await this.contract['recordSwap']!(agent, success);
-            logger.debug(`[ReputationService] Tx broadcasted: ${tx.hash}. Waiting for confirmation...`);
-
-            // Wait for it to land
-            const receipt = await tx.wait();
-            if (receipt.status === 1) {
-                logger.info(`[ReputationService] On-chain reputation updated successfully for agent ${agent}.`);
-            } else {
-                logger.error(`[ReputationService] Transaction reverted. Hash: ${tx.hash}`);
-            }
-
-        } catch (error) {
-            logger.error(`[ReputationService] Error interacting with smart contract:`, error instanceof Error ? error : new Error(String(error)));
-        }
+    try {
+      const tx = await this.contract['recordSwap']!(agent, success);
+      const receipt = await tx.wait();
+      if (receipt.status === 1) {
+        logger.info(`[ReputationService] Reputation updated for ${agent} (tx=${tx.hash})`);
+        return tx.hash as string;
+      }
+      logger.error(`[ReputationService] recordSwap reverted. Hash: ${tx.hash}`);
+      return null;
+    } catch (error) {
+      logger.error(
+        '[ReputationService] Error recording swap outcome',
+        error instanceof Error ? error : new Error(String(error))
+      );
+      return null;
     }
+  }
 
-    /**
-     * Retrieves the reputation stats for a given agent address.
-     * @param agent Address of the bot/agent to look up
-     * @returns Object containing total swaps, successful swaps, and a trust score (percentage)
-     */
-    public async getReputation(agent: string): Promise<{ total: number; success: number; score: string } | null> {
-        if (!this.isConfigured || !this.contract) {
-            return null;
-        }
+  public async batchRecordSwapOutcomes(
+    agents: string[],
+    successes: boolean[]
+  ): Promise<string | null> {
+    if (!this.isConfigured || !this.contract || agents.length === 0) return null;
 
-        try {
-            // contract.getReputation returns [totalSwaps, successSwaps] as BigInts
-            const result = await this.contract['getReputation']!(agent);
-            
-            // Result is usually an array/object with BigInt properties
-            const total = BigInt(result[0]); // Ensure BigInt
-            const success = BigInt(result[1]); // Ensure BigInt
-
-            let score = "0.0";
-            if (total > 0n) {
-                // Calculation: (success * 1000n) / total (yields e.g. 985 for 98.5%)
-                const basisPoints = (success * 1000n) / total;
-                const numericScore = Number(basisPoints) / 10;
-                score = numericScore.toFixed(1);
-            }
-
-            return { 
-                total: Number(total), 
-                success: Number(success), 
-                score 
-            };
-        } catch (error) {
-            logger.error(`[ReputationService] Failed to fetch reputation for ${agent}:`, error instanceof Error ? error : new Error(String(error)));
-            return null;
-        }
+    try {
+      const tx = await this.contract['batchRecordSwaps']!(agents, successes);
+      const receipt = await tx.wait();
+      return receipt.status === 1 ? (tx.hash as string) : null;
+    } catch (error) {
+      logger.error(
+        '[ReputationService] Error batch recording swaps',
+        error instanceof Error ? error : new Error(String(error))
+      );
+      return null;
     }
+  }
 
-    /**
-     * Helper to get the bot's own wallet address if configured.
-     */
-    public getBotAddress(): string | null {
-        return this.wallet ? this.wallet.address : null;
+  public async slashAgent(agent: string): Promise<string | null> {
+    if (!this.isConfigured || !this.contract) return null;
+
+    try {
+      const tx = await this.contract['slashAgent']!(agent);
+      const receipt = await tx.wait();
+      return receipt.status === 1 ? (tx.hash as string) : null;
+    } catch (error) {
+      logger.error(
+        '[ReputationService] Error slashing agent',
+        error instanceof Error ? error : new Error(String(error))
+      );
+      return null;
     }
+  }
+
+  public async getReputation(agent: string): Promise<AgentReputationStats | null> {
+    if (!this.isConfigured || !this.contract) return null;
+
+    try {
+      const [totalRaw, successRaw, slashRaw] = await this.contract['getReputation']!(agent);
+      const total = BigInt(totalRaw);
+      const success = BigInt(successRaw);
+      const slashes = BigInt(slashRaw);
+
+      let score = '0.0';
+      if (total > 0n) {
+        const basisPoints = (success * 1000n) / total;
+        score = (Number(basisPoints) / 10).toFixed(1);
+      }
+
+      return {
+        total: Number(total),
+        success: Number(success),
+        slashes: Number(slashes),
+        score,
+      };
+    } catch (error) {
+      logger.error(
+        `[ReputationService] Failed to fetch reputation for ${agent}`,
+        error instanceof Error ? error : new Error(String(error))
+      );
+      return null;
+    }
+  }
+
+  public getBotAddress(): string | null {
+    return this.wallet ? this.wallet.address : null;
+  }
 }
 
 export const reputationService = new ReputationService();

@@ -19,8 +19,20 @@ export interface AudioProcessingResult {
   duration?: number;
 }
 
+function isPathInsideDir(targetPath: string, baseDir: string): boolean {
+  const rel = path.relative(baseDir, targetPath);
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
 export async function convertAudio(options: AudioProcessingOptions): Promise<AudioProcessingResult> {
-  const { inputPath, outputPath, format = 'mp3', sampleRate = 16000, channels = 1, bitrate = '128k' } = options;
+  const {
+    inputPath,
+    outputPath,
+    format = 'mp3',
+    sampleRate = 16000,
+    channels = 1,
+    bitrate = '128k',
+  } = options;
 
   try {
     await fs.access(inputPath);
@@ -29,7 +41,10 @@ export async function convertAudio(options: AudioProcessingOptions): Promise<Aud
     const sanitizedOutputPath = path.resolve(outputPath);
     const allowedDir = path.resolve(process.cwd(), 'temp');
 
-    if (!sanitizedInputPath.startsWith(allowedDir) || !sanitizedOutputPath.startsWith(allowedDir)) {
+    if (
+      !isPathInsideDir(sanitizedInputPath, allowedDir) ||
+      !isPathInsideDir(sanitizedOutputPath, allowedDir)
+    ) {
       throw new Error('File paths must be within allowed directory bounds.');
     }
 
@@ -39,24 +54,24 @@ export async function convertAudio(options: AudioProcessingOptions): Promise<Aud
       '-ar', sampleRate.toString(),
       '-ac', channels.toString(),
       '-b:a', bitrate,
-      '-y', 
-      sanitizedOutputPath
+      '-y',
+      sanitizedOutputPath,
     ];
 
     logger.info('Starting audio conversion', { input: sanitizedInputPath, format });
 
     const result = await spawnProcess('ffmpeg', ffmpegArgs);
 
-    if (result.success) {
-      await fs.access(sanitizedOutputPath);
-      const duration = await getAudioDuration(sanitizedOutputPath);
-
-      logger.info('Audio conversion completed successfully', { outputPath: sanitizedOutputPath, duration });
-      return { success: true, outputPath: sanitizedOutputPath, duration };
-    } else {
+    if (!result.success) {
       logger.error('Audio conversion failed', { error: result.error });
       return { success: false, error: result.error };
     }
+
+    await fs.access(sanitizedOutputPath);
+    const duration = await getAudioDuration(sanitizedOutputPath);
+
+    logger.info('Audio conversion completed successfully', { outputPath: sanitizedOutputPath, duration });
+    return { success: true, outputPath: sanitizedOutputPath, duration };
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : 'Unknown error';
     logger.error('Audio processing error', { error: errorMessage });
@@ -66,48 +81,70 @@ export async function convertAudio(options: AudioProcessingOptions): Promise<Aud
 
 function getAudioCodec(format: string): string {
   switch (format) {
-    case 'mp3': return 'libmp3lame';
-    case 'ogg': return 'libvorbis';
-    case 'webm': return 'libopus';
-    case 'wav': default: return 'pcm_s16le';
+    case 'mp3':
+      return 'libmp3lame';
+    case 'ogg':
+      return 'libvorbis';
+    case 'webm':
+      return 'libopus';
+    case 'wav':
+    default:
+      return 'pcm_s16le';
   }
 }
 
-function spawnProcess(command: string, args: string[]): Promise<{ success: boolean; error?: string }> {
+function spawnProcess(
+  command: string,
+  args: string[],
+  timeoutMs = 30000
+): Promise<{ success: boolean; stdout: string; error?: string }> {
   return new Promise((resolve) => {
     const proc = spawn(command, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+    let stdout = '';
     let stderr = '';
+    let settled = false;
 
-    proc.stderr.on('data', (data) => { stderr += data.toString(); });
-    proc.on('close', (code) => {
-      if (code === 0) resolve({ success: true });
-      else resolve({ success: false, error: `Process exited with code ${code}: ${stderr}` });
-    });
-    proc.on('error', (error) => resolve({ success: false, error: `Process error: ${error.message}` }));
+    const finish = (payload: { success: boolean; stdout: string; error?: string }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(payload);
+    };
 
-    setTimeout(() => {
+    const timer = setTimeout(() => {
       if (!proc.killed) {
-        proc.kill();
-        resolve({ success: false, error: 'Process timeout' });
+        proc.kill('SIGKILL');
       }
-    }, 30000);
+      finish({ success: false, stdout, error: 'Process timeout' });
+    }, timeoutMs);
+
+    proc.stdout.on('data', (data) => {
+      stdout += data.toString();
+    });
+    proc.stderr.on('data', (data) => {
+      stderr += data.toString();
+    });
+    proc.on('close', (code) => {
+      if (code === 0) {
+        finish({ success: true, stdout });
+      } else {
+        finish({ success: false, stdout, error: `Process exited with code ${code}: ${stderr}` });
+      }
+    });
+    proc.on('error', (error) => {
+      finish({ success: false, stdout, error: `Process error: ${error.message}` });
+    });
   });
 }
 
 async function getAudioDuration(filePath: string): Promise<number> {
   try {
     const args = ['-v', 'quiet', '-show_entries', 'format=duration', '-of', 'csv=p=0', filePath];
-    const result = await new Promise<string>((resolve, reject) => {
-      const proc = spawn('ffprobe', args, { stdio: ['pipe', 'pipe', 'pipe'] });
-      let stdout = '';
-      let stderr = '';
-
-      proc.stdout.on('data', (data) => { stdout += data.toString(); });
-      proc.stderr.on('data', (data) => { stderr += data.toString(); });
-      proc.on('close', (code) => code === 0 ? resolve(stdout.trim()) : reject(new Error(`ffprobe failed: ${stderr}`)));
-      proc.on('error', reject);
-    });
-    return parseFloat(result) || 0;
+    const result = await spawnProcess('ffprobe', args, 15000);
+    if (!result.success) {
+      throw new Error(result.error || 'ffprobe failed');
+    }
+    return parseFloat(result.stdout.trim()) || 0;
   } catch (error) {
     logger.warn('Failed to get audio duration', { error });
     return 0;
@@ -115,19 +152,21 @@ async function getAudioDuration(filePath: string): Promise<number> {
 }
 
 export async function cleanupAudioFiles(filePaths: string[]): Promise<void> {
-  for (const filePath of filePaths) {
-    try {
-      await fs.unlink(filePath);
-    } catch (error) {
-      logger.warn('Failed to cleanup audio file', { filePath, error });
-    }
-  }
+  await Promise.allSettled(
+    filePaths.map(async (filePath) => {
+      try {
+        await fs.unlink(filePath);
+      } catch (error) {
+        logger.warn('Failed to cleanup audio file', { filePath, error });
+      }
+    })
+  );
 }
 
-/**
- * Validate audio file format and size
- */
-export async function validateAudioFile(filePath: string, maxSizeMB: number = 25): Promise<{ valid: boolean; error?: string }> {
+export async function validateAudioFile(
+  filePath: string,
+  maxSizeMB = 25
+): Promise<{ valid: boolean; error?: string }> {
   try {
     const stats = await fs.stat(filePath);
     const sizeMB = stats.size / (1024 * 1024);
@@ -135,55 +174,26 @@ export async function validateAudioFile(filePath: string, maxSizeMB: number = 25
     if (sizeMB > maxSizeMB) {
       return {
         valid: false,
-        error: `File size ${sizeMB.toFixed(2)}MB exceeds maximum ${maxSizeMB}MB`
+        error: `File size ${sizeMB.toFixed(2)}MB exceeds maximum ${maxSizeMB}MB`,
       };
     }
 
-    // Check if file is a valid audio format using ffprobe
-    const args = [
-      '-v', 'quiet',
-      '-show_entries', 'stream=codec_type',
-      '-of', 'csv=p=0',
-      filePath
-    ];
+    const args = ['-v', 'quiet', '-show_entries', 'stream=codec_type', '-of', 'csv=p=0', filePath];
+    const result = await spawnProcess('ffprobe', args, 15000);
 
-    const result = await new Promise<string>((resolve, reject) => {
-      const process = spawn('ffprobe', args, {
-        stdio: ['pipe', 'pipe', 'pipe']
-      });
+    if (!result.success) {
+      return { valid: false, error: result.error || 'Invalid audio file' };
+    }
 
-      let stdout = '';
-
-      process.stdout.on('data', (data) => {
-        stdout += data.toString();
-      });
-
-      process.on('close', (code) => {
-        if (code === 0) {
-          resolve(stdout.trim());
-        } else {
-          reject(new Error('Invalid audio file'));
-        }
-      });
-
-      process.on('error', (error) => {
-        reject(error);
-      });
-    });
-
-    if (!result.includes('audio')) {
-      return {
-        valid: false,
-        error: 'File does not contain valid audio stream'
-      };
+    if (!result.stdout.includes('audio')) {
+      return { valid: false, error: 'File does not contain valid audio stream' };
     }
 
     return { valid: true };
-
   } catch (error) {
     return {
       valid: false,
-      error: error instanceof Error ? error.message : 'File validation failed'
+      error: error instanceof Error ? error.message : 'File validation failed',
     };
   }
 }

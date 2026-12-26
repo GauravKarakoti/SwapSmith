@@ -1,109 +1,103 @@
 /**
  * Across Protocol Adapter
- * Bridge adapter for Across Protocol
  */
 
+import crypto from 'crypto';
 import axios from 'axios';
-import { BridgeConfig } from '../../config/bridge-config';
+import { BRIDGE_CONFIGS, type BridgeConfig } from '../../config/bridge-config';
 import {
   BaseBridgeAdapter,
-  BridgeQuote,
-  BridgeOrder,
-  BridgeQuoteRequest,
-  BridgeOrderRequest,
+  type BridgeQuote,
+  type BridgeOrder,
+  type BridgeQuoteRequest,
+  type BridgeOrderRequest,
   createBaseQuote,
   handleBridgeError,
+  safeBigInt,
   withRetry,
 } from './base-bridge-adapter';
 
-// Across API response types
 interface AcrossQuoteResponse {
-  route: {
+  route?: {
     fromToken: string;
     toToken: string;
     fromChain: number;
     toChain: number;
   };
-  inputAmount: string;
-  outputAmount: string;
-  outputAmountMin: string;
-  estimatedGas: string;
-  gasPrice: string;
-  relayerFee: string;
-  recipient: string;
-  depositAddress: string;
-  exclusiveRelayer: string;
-  quoteTimestamp: number;
-  fillDeadline: number;
+  inputAmount?: string;
+  outputAmount?: string;
+  outputAmountMin?: string;
+  estimatedGas?: string;
+  gasPrice?: string;
+  relayerFee?: string;
+  recipient?: string;
+  depositAddress?: string;
+  quoteTimestamp?: number;
+  fillDeadline?: number;
 }
 
+const CHAIN_IDS: Record<string, number> = {
+  ethereum: 1,
+  polygon: 137,
+  arbitrum: 42161,
+  optimism: 10,
+  base: 8453,
+};
+
 export class AcrossAdapter extends BaseBridgeAdapter {
-  private apiKey: string;
+  private readonly apiKey: string;
 
   constructor(config: BridgeConfig) {
     super('across', config);
-    this.apiKey = process.env['ACROSS_API_KEY']!;
+    this.apiKey = process.env['ACROSS_API_KEY'] ?? '';
   }
 
-  /**
-   * Get quote from Across Protocol
-   */
   async getQuote(request: BridgeQuoteRequest): Promise<BridgeQuote> {
     try {
-      const fromChainId = this.getChainId(request.fromChain);
-      const toChainId = this.getChainId(request.toChain);
-
-      const response = await withRetry(async () => {
-        return axios.get<AcrossQuoteResponse>(
-          `${this.config.apiBaseUrl}/api/suggested-fees`,
-          {
+      const response = await withRetry(
+        () =>
+          axios.get<AcrossQuoteResponse>(`${this.config.apiBaseUrl}/api/suggested-fees`, {
             params: {
               token: request.fromToken,
               amount: request.amount,
-              destinationChainId: toChainId,
-              originChainId: fromChainId,
+              destinationChainId: this.getChainId(request.toChain),
+              originChainId: this.getChainId(request.fromChain),
               recipient: request.userAddress,
             },
             headers: this.getHeaders(),
             timeout: this.config.timeout,
-          }
-        );
-      }, this.config.retryAttempts);
+          }),
+        this.config.retryAttempts
+      );
 
       const data = response.data;
-
-      // Calculate fees
-      const gasEstimate = BigInt(data.estimatedGas || '200000');
-      const gasFee = (gasEstimate * BigInt(data.gasPrice || '20000000000')) / BigInt(1e18);
-      const relayerFee = BigInt(data.relayerFee || '0');
+      const gasEstimate = safeBigInt(data.estimatedGas, 200_000n);
+      const gasFee = (gasEstimate * safeBigInt(data.gasPrice, 20_000_000_000n)) / 10n ** 18n;
+      const relayerFee = safeBigInt(data.relayerFee, 0n);
       const totalFee = gasFee + relayerFee;
-      const outputAmountMin = BigInt(data.outputAmountMin);
+      const outputMin = safeBigInt(data.outputAmountMin ?? data.outputAmount, 0n);
 
-      const quote: BridgeQuote = createBaseQuote(
+      const quote = createBaseQuote(
         this.name,
         this.config.displayName,
         request,
-        outputAmountMin.toString(),
+        outputMin.toString(),
         {
-          toAmount: outputAmountMin.toString(),
           gasEstimate: gasEstimate.toString(),
           gasFee: gasFee.toString(),
           bridgeFee: relayerFee.toString(),
           totalFee: totalFee.toString(),
           depositAddress: data.depositAddress,
-          estimatedTime: {
-            min: this.config.avgExecutionTime.min,
-            max: this.config.avgExecutionTime.max,
-          },
+          allowanceTarget: data.depositAddress,
+          estimatedTime: this.config.avgExecutionTime,
           instant: this.config.features.instantExecution,
           confidence: this.config.reliability.score,
-          expiresAt: new Date(data.fillDeadline * 1000).toISOString(),
+          expiresAt: data.fillDeadline
+            ? new Date(data.fillDeadline * 1000).toISOString()
+            : undefined,
           route: [request.fromChain, request.toChain],
         }
       );
-
-      // Add allowance target for token approval
-      quote.allowanceTarget = data.depositAddress;
 
       return quote;
     } catch (error) {
@@ -111,143 +105,82 @@ export class AcrossAdapter extends BaseBridgeAdapter {
     }
   }
 
-  /**
-   * Create order on Across Protocol
-   */
   async createOrder(request: BridgeOrderRequest): Promise<BridgeOrder> {
-    try {
-      const quote = request.quote;
-      
-      if (!quote.depositAddress) {
-        throw new Error('Across: No deposit address in quote');
-      }
-
-      // For Across, the order is created when user sends funds to deposit address
-      // We just return the order info
-      const order: BridgeOrder = {
-        orderId: `across-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,
-        depositAddress: quote.depositAddress,
-        depositAmount: quote.fromAmount,
-        depositToken: quote.fromToken,
-        depositChain: quote.fromChain,
-        receiveAmount: quote.toAmount,
-        receiveToken: quote.toToken,
-        receiveChain: quote.toChain,
-        status: 'pending',
-        expiry: quote.expiresAt,
-      };
-
-      return order;
-    } catch (error) {
-      throw handleBridgeError(error, 'Across');
+    const { quote } = request;
+    if (!quote.depositAddress) {
+      throw handleBridgeError(new Error('No deposit address in quote'), 'Across');
     }
+
+    return {
+      orderId: `across-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`,
+      depositAddress: quote.depositAddress,
+      depositAmount: quote.fromAmount,
+      depositToken: quote.fromToken,
+      depositChain: quote.fromChain,
+      receiveAmount: quote.toAmount,
+      receiveToken: quote.toToken,
+      receiveChain: quote.toChain,
+      status: 'pending',
+      expiry: quote.expiresAt,
+    };
   }
 
-  /**
-   * Get order status
-   */
   async getOrderStatus(orderId: string): Promise<BridgeOrder> {
-    try {
-      // Across doesn't have a direct order lookup API
-      // In production, you'd track by deposit tx hash
-      return {
-        orderId,
-        depositAddress: '',
-        depositAmount: '0',
-        depositToken: '',
-        depositChain: '',
-        receiveAmount: '0',
-        receiveToken: '',
-        receiveChain: '',
-        status: 'pending',
-      };
-    } catch (error) {
-      throw handleBridgeError(error, 'Across');
-    }
+    return {
+      orderId,
+      depositAddress: '',
+      depositAmount: '0',
+      depositToken: '',
+      depositChain: '',
+      receiveAmount: '0',
+      receiveToken: '',
+      receiveChain: '',
+      status: 'pending',
+    };
   }
 
-  /**
-   * Get supported tokens for a chain
-   */
   async getSupportedTokens(_chain: string): Promise<string[]> {
-    // Common tokens across supported chains
-    const commonTokens = ['ETH', 'USDC', 'USDT', 'WBTC', 'DAI', 'WETH'];
-    return commonTokens;
+    return ['ETH', 'USDC', 'USDT', 'WBTC', 'DAI', 'WETH'];
   }
 
-  /**
-   * Estimate gas for the transaction
-   */
   async estimateGas(request: BridgeQuoteRequest): Promise<string> {
     try {
-      const quote = await this.getQuote(request);
-      return quote.gasEstimate;
+      return (await this.getQuote(request)).gasEstimate;
     } catch {
-      // Default gas estimate
       return '200000';
     }
   }
 
-  /**
-   * Validate address
-   */
   async validateAddress(address: string, _chain: string): Promise<boolean> {
     return /^0x[a-fA-F0-9]{40}$/.test(address);
   }
 
-  /**
-   * Get allowance target
-   */
-  async getAllowanceTarget(fromToken: string, _fromChain: string): Promise<string | null> {
-    // Across uses deposit address as allowance target
+  async getAllowanceTarget(fromToken: string, fromChain: string): Promise<string | null> {
     try {
       const quote = await this.getQuote({
-        fromChain: 'ethereum',
+        fromChain,
         toChain: 'polygon',
         fromToken,
         toToken: fromToken,
         amount: '1',
       });
-      return quote.depositAddress || null;
+      return quote.allowanceTarget ?? quote.depositAddress ?? null;
     } catch {
       return null;
     }
   }
 
-  /**
-   * Get HTTP headers for API requests
-   */
   private getHeaders(): Record<string, string> {
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-    };
-    
-    if (this.apiKey) {
-      headers['x-api-key'] = this.apiKey;
-    }
-    
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (this.apiKey) headers['x-api-key'] = this.apiKey;
     return headers;
   }
 
-  /**
-   * Convert chain name to chain ID
-   */
   private getChainId(chainName: string): number {
-    const chainIds: Record<string, number> = {
-      ethereum: 1,
-      polygon: 137,
-      arbitrum: 42161,
-      optimism: 10,
-      base: 8453,
-    };
-    return chainIds[chainName.toLowerCase()] || 1;
+    return CHAIN_IDS[chainName.toLowerCase()] ?? 1;
   }
 }
 
-/**
- * Factory function to create Across adapter
- */
 export function createAcrossAdapter(): AcrossAdapter {
-  const { BRIDGE_CONFIGS } = require('../../config/bridge-config');
   return new AcrossAdapter(BRIDGE_CONFIGS.across);
 }

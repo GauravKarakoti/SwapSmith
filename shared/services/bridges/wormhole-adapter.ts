@@ -1,59 +1,73 @@
 /**
  * Wormhole Adapter
- * Bridge adapter for Wormhole Protocol
  */
 
+import crypto from 'crypto';
 import axios from 'axios';
-import { BridgeConfig } from '../../config/bridge-config';
+import { BRIDGE_CONFIGS, type BridgeConfig } from '../../config/bridge-config';
 import {
   BaseBridgeAdapter,
-  BridgeQuote,
-  BridgeOrder,
-  BridgeQuoteRequest,
-  BridgeOrderRequest,
+  type BridgeQuote,
+  type BridgeOrder,
+  type BridgeQuoteRequest,
+  type BridgeOrderRequest,
   createBaseQuote,
   handleBridgeError,
+  safeBigInt,
   withRetry,
 } from './base-bridge-adapter';
 
-// Wormhole API response types
 interface WormholeQuoteResponse {
-  sourceChain: number;
-  destinationChain: number;
-  sourceToken: string;
-  destinationToken: string;
-  amountIn: string;
-  amountOut: string;
-  amountOutMin: string;
-  bridgeFee: string;
-  estimatedGas: string;
-  depositAddress: string;
+  amountOut?: string;
+  amountOutMin?: string;
+  bridgeFee?: string;
+  estimatedGas?: string;
+  depositAddress?: string;
   vaa?: string;
 }
 
+const CHAIN_IDS: Record<string, number> = {
+  ethereum: 2,
+  polygon: 5,
+  arbitrum: 23,
+  optimism: 24,
+  avalanche: 6,
+  bsc: 4,
+  solana: 1,
+  base: 30,
+  fantom: 10,
+  celo: 14,
+};
+
+const TOKENS_BY_CHAIN: Record<string, string[]> = {
+  ethereum: ['ETH', 'USDC', 'USDT', 'WBTC', 'WETH', 'WH'],
+  polygon: ['MATIC', 'USDC', 'USDT', 'WMATIC', 'WH'],
+  arbitrum: ['ETH', 'USDC', 'USDT', 'WETH', 'WH'],
+  optimism: ['ETH', 'USDC', 'USDT', 'WETH', 'WH'],
+  avalanche: ['AVAX', 'USDC', 'USDT', 'WAVAX', 'WH'],
+  bsc: ['BNB', 'USDC', 'USDT', 'WBNB', 'WH'],
+  solana: ['SOL', 'USDC', 'USDT', 'WSOL'],
+  base: ['ETH', 'USDC', 'USDT', 'WETH'],
+  fantom: ['FTM', 'USDC', 'USDT', 'WFTM'],
+  celo: ['CELO', 'cUSD', 'cEUR'],
+};
+
 export class WormholeAdapter extends BaseBridgeAdapter {
-  private apiKey: string;
+  private readonly apiKey: string;
 
   constructor(config: BridgeConfig) {
     super('wormhole', config);
-    this.apiKey = process.env['WORMHOLE_API_KEY']!;
+    this.apiKey = process.env['WORMHOLE_API_KEY'] ?? '';
   }
 
-  /**
-   * Get quote from Wormhole
-   */
   async getQuote(request: BridgeQuoteRequest): Promise<BridgeQuote> {
     try {
-      const fromChainId = this.getChainId(request.fromChain);
-      const toChainId = this.getChainId(request.toChain);
-
-      const response = await withRetry(async () => {
-        return axios.get<WormholeQuoteResponse>(
-          `${this.config.apiBaseUrl}/v1/quote`,
-          {
+      const response = await withRetry(
+        () =>
+          axios.get<WormholeQuoteResponse>(`${this.config.apiBaseUrl}/v1/quote`, {
             params: {
-              sourceChain: fromChainId,
-              destinationChain: toChainId,
+              sourceChain: this.getChainId(request.fromChain),
+              destinationChain: this.getChainId(request.toChain),
               sourceToken: request.fromToken,
               destinationToken: request.toToken,
               amount: request.amount,
@@ -61,198 +75,118 @@ export class WormholeAdapter extends BaseBridgeAdapter {
             },
             headers: this.getHeaders(),
             timeout: this.config.timeout,
-          }
-        );
-      }, this.config.retryAttempts);
+          }),
+        this.config.retryAttempts
+      );
 
       const data = response.data;
-
-      // Calculate fees
-      const gasEstimate = BigInt(data.estimatedGas || '250000');
-      const gasPrice = BigInt('20000000000'); // 20 gwei default
-      const gasFee = (gasEstimate * gasPrice) / BigInt(1e18);
-      const bridgeFee = BigInt(data.bridgeFee || '0');
+      const gasEstimate = safeBigInt(data.estimatedGas, 250_000n);
+      const gasFee = (gasEstimate * 20_000_000_000n) / 10n ** 18n;
+      const bridgeFee = safeBigInt(data.bridgeFee, 0n);
       const totalFee = gasFee + bridgeFee;
-      const outputAmountMin = BigInt(data.amountOutMin || '0');
+      const outputMin = safeBigInt(data.amountOutMin ?? data.amountOut, 0n);
 
-      const quote: BridgeQuote = createBaseQuote(
+      return createBaseQuote(
         this.name,
         this.config.displayName,
         request,
-        outputAmountMin.toString(),
+        outputMin.toString(),
         {
-          toAmount: outputAmountMin.toString(),
           gasEstimate: gasEstimate.toString(),
           gasFee: gasFee.toString(),
           bridgeFee: bridgeFee.toString(),
           totalFee: totalFee.toString(),
           depositAddress: data.depositAddress,
-          estimatedTime: {
-            min: this.config.avgExecutionTime.min,
-            max: this.config.avgExecutionTime.max,
-          },
+          allowanceTarget: data.depositAddress,
+          estimatedTime: this.config.avgExecutionTime,
           instant: this.config.features.instantExecution,
           confidence: this.config.reliability.score,
           route: [request.fromChain, request.toChain],
         }
       );
-
-      quote.allowanceTarget = data.depositAddress;
-
-      return quote;
     } catch (error) {
       throw handleBridgeError(error, 'Wormhole');
     }
   }
 
-  /**
-   * Create order on Wormhole
-   */
   async createOrder(request: BridgeOrderRequest): Promise<BridgeOrder> {
-    try {
-      const quote = request.quote;
-
-      if (!quote.depositAddress) {
-        throw new Error('Wormhole: No deposit address in quote');
-      }
-
-      const order: BridgeOrder = {
-        orderId: `wormhole-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,
-        depositAddress: quote.depositAddress,
-        depositAmount: quote.fromAmount,
-        depositToken: quote.fromToken,
-        depositChain: quote.fromChain,
-        receiveAmount: quote.toAmount,
-        receiveToken: quote.toToken,
-        receiveChain: quote.toChain,
-        status: 'pending',
-      };
-
-      return order;
-    } catch (error) {
-      throw handleBridgeError(error, 'Wormhole');
+    const { quote } = request;
+    if (!quote.depositAddress) {
+      throw handleBridgeError(new Error('No deposit address in quote'), 'Wormhole');
     }
-  }
 
-  /**
-   * Get order status
-   */
-  async getOrderStatus(orderId: string): Promise<BridgeOrder> {
-    try {
-      // In production, look up by transaction hash
-      return {
-        orderId,
-        depositAddress: '',
-        depositAmount: '0',
-        depositToken: '',
-        depositChain: '',
-        receiveAmount: '0',
-        receiveToken: '',
-        receiveChain: '',
-        status: 'pending',
-      };
-    } catch (error) {
-      throw handleBridgeError(error, 'Wormhole');
-    }
-  }
-
-  /**
-   * Get supported tokens for a chain
-   */
-  async getSupportedTokens(chain: string): Promise<string[]> {
-    const tokenMap: Record<string, string[]> = {
-      ethereum: ['ETH', 'USDC', 'USDT', 'WBTC', 'WETH', 'WH'],
-      polygon: ['MATIC', 'USDC', 'USDT', 'WMATIC', 'WH'],
-      arbitrum: ['ETH', 'USDC', 'USDT', 'WETH', 'WH'],
-      optimism: ['ETH', 'USDC', 'USDT', 'WETH', 'WH'],
-      avalanche: ['AVAX', 'USDC', 'USDT', 'WAVAX', 'WH'],
-      bsc: ['BNB', 'USDC', 'USDT', 'WBNB', 'WH'],
-      solana: ['SOL', 'USDC', 'USDT', 'WSOL'],
-      base: ['ETH', 'USDC', 'USDT', 'WETH'],
-      fantom: ['FTM', 'USDC', 'USDT', 'WFTM'],
-      celo: ['CELO', 'cUSD', 'cEUR'],
+    return {
+      orderId: `wormhole-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`,
+      depositAddress: quote.depositAddress,
+      depositAmount: quote.fromAmount,
+      depositToken: quote.fromToken,
+      depositChain: quote.fromChain,
+      receiveAmount: quote.toAmount,
+      receiveToken: quote.toToken,
+      receiveChain: quote.toChain,
+      status: 'pending',
     };
-    return tokenMap[chain.toLowerCase()] || [];
   }
 
-  /**
-   * Estimate gas for the transaction
-   */
+  async getOrderStatus(orderId: string): Promise<BridgeOrder> {
+    return {
+      orderId,
+      depositAddress: '',
+      depositAmount: '0',
+      depositToken: '',
+      depositChain: '',
+      receiveAmount: '0',
+      receiveToken: '',
+      receiveChain: '',
+      status: 'pending',
+    };
+  }
+
+  async getSupportedTokens(chain: string): Promise<string[]> {
+    return TOKENS_BY_CHAIN[chain.toLowerCase()] ?? [];
+  }
+
   async estimateGas(request: BridgeQuoteRequest): Promise<string> {
     try {
-      const quote = await this.getQuote(request);
-      return quote.gasEstimate;
+      return (await this.getQuote(request)).gasEstimate;
     } catch {
       return '250000';
     }
   }
 
-  /**
-   * Validate address
-   */
   async validateAddress(address: string, chain: string): Promise<boolean> {
-    // Support both EVM and Solana addresses
     if (chain.toLowerCase() === 'solana') {
       return /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(address);
     }
     return /^0x[a-fA-F0-9]{40}$/.test(address);
   }
 
-  /**
-   * Get allowance target
-   */
-  async getAllowanceTarget(fromToken: string, _fromChain: string): Promise<string | null> {
+  async getAllowanceTarget(fromToken: string, fromChain: string): Promise<string | null> {
     try {
       const quote = await this.getQuote({
-        fromChain: 'ethereum',
+        fromChain,
         toChain: 'polygon',
         fromToken,
         toToken: fromToken,
         amount: '1',
       });
-      return quote.allowanceTarget || null;
+      return quote.allowanceTarget ?? null;
     } catch {
       return null;
     }
   }
 
-  /**
-   * Get HTTP headers
-   */
   private getHeaders(): Record<string, string> {
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-    };
-    if (this.apiKey) {
-      headers['x-api-key'] = this.apiKey;
-    }
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (this.apiKey) headers['x-api-key'] = this.apiKey;
     return headers;
   }
 
-  /**
-   * Convert chain name to chain ID
-   */
   private getChainId(chainName: string): number {
-    const chainIds: Record<string, number> = {
-      ethereum: 2,
-      polygon: 5,
-      arbitrum: 23,
-      optimism: 24,
-      avalanche: 6,
-      bsc: 4,
-      solana: 1,
-      base: 30,
-      fantom: 10,
-      celo: 14,
-    };
-    return chainIds[chainName.toLowerCase()] || 2;
+    return CHAIN_IDS[chainName.toLowerCase()] ?? 2;
   }
 }
 
-/**
- * Factory function to create Wormhole adapter
- */
 export function createWormholeAdapter(): WormholeAdapter {
-  const { BRIDGE_CONFIGS } = require('../../config/bridge-config');
   return new WormholeAdapter(BRIDGE_CONFIGS.wormhole);
 }

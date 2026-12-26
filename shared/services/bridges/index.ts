@@ -1,9 +1,14 @@
 /**
  * Bridge Adapters Index
- * Export all bridge protocol adapters
  */
 
-import { BaseBridgeAdapter } from './base-bridge-adapter';
+import {
+  BaseBridgeAdapter,
+  type BridgeQuote,
+  type BridgeOrder,
+  type BridgeQuoteRequest,
+  type BridgeOrderRequest,
+} from './base-bridge-adapter';
 import { AcrossAdapter, createAcrossAdapter } from './across-adapter';
 import { StargateAdapter, createStargateAdapter } from './stargate-adapter';
 import { LayerZeroAdapter, createLayerZeroAdapter } from './layerzero-adapter';
@@ -21,35 +26,24 @@ export {
   createWormholeAdapter,
 };
 
-// Export types
-export type {
-  BridgeQuote,
-  BridgeOrder,
-  BridgeQuoteRequest,
-  BridgeOrderRequest,
-} from './base-bridge-adapter';
+export type { BridgeQuote, BridgeOrder, BridgeQuoteRequest, BridgeOrderRequest };
 
-// Factory function to create all adapters
+const ADAPTER_FACTORIES: Record<string, () => BaseBridgeAdapter> = {
+  across: createAcrossAdapter,
+  stargate: createStargateAdapter,
+  layerzero: createLayerZeroAdapter,
+  wormhole: createWormholeAdapter,
+};
+
 export function createAllAdapters(): Map<string, BaseBridgeAdapter> {
   const adapters = new Map<string, BaseBridgeAdapter>();
-  
-  adapters.set('across', createAcrossAdapter());
-  adapters.set('stargate', createStargateAdapter());
-  adapters.set('layerzero', createLayerZeroAdapter());
-  adapters.set('wormhole', createWormholeAdapter());
-  
+  for (const [name, factory] of Object.entries(ADAPTER_FACTORIES)) {
+    adapters.set(name, factory());
+  }
   return adapters;
 }
 
-// Create a specific adapter
 export function createAdapter(bridgeName: string): BaseBridgeAdapter | null {
-  const adapters: Record<string, () => BaseBridgeAdapter> = {
-    across: createAcrossAdapter,
-    stargate: createStargateAdapter,
-    layerzero: createLayerZeroAdapter,
-    wormhole: createWormholeAdapter,
-  };
-  
-  const factory = adapters[bridgeName.toLowerCase()];
+  const factory = ADAPTER_FACTORIES[bridgeName.toLowerCase()];
   return factory ? factory() : null;
 }
