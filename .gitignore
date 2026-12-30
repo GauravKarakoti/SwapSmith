@@ -27,7 +27,8 @@ bot\test_debug_output_2.txt
 *.txt
 junit.xml
 coverage/
-
+test-results.json
+limit-order-test.log
 
 shared/.env
 

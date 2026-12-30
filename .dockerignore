@@ -10,6 +10,7 @@ node_modules
 # Testing
 coverage
 test-results.json
+limit-order-test.log
 
 # Build outputs
 dist
