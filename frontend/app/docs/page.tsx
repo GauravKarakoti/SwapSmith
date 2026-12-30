@@ -23,9 +23,9 @@ const QUICK_LINKS = [
   },
   {
     icon: MessageSquare,
-    title: 'Community & Support',
-    description: 'Join the Telegram bot or open a GitHub issue for support.',
-    href: 'https://t.me/SwapSmithBot',
+    title: 'Support',
+    description: 'Contact me or open a GitHub issue for support.',
+    href: 'https://t.me/GauravKarakoti',
   },
 ]
 

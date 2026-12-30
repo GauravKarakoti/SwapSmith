@@ -180,13 +180,13 @@ export default function Footer() {
             <div className="space-y-6 col-span-2 sm:col-span-1">
               <h4 className="text-[10px] font-black uppercase tracking-[0.2em] text-slate-500 dark:text-zinc-500">Connect</h4>
               <div className="flex flex-wrap gap-3">
-                <a href="https://twitter.com/SwapSmith" target="_blank" rel="noopener noreferrer" className="p-2.5 bg-slate-100 dark:bg-white/5 border border-slate-200 dark:border-white/10 rounded-xl text-slate-400 dark:text-gray-400 hover:text-blue-500 dark:hover:text-blue-400 hover:bg-slate-200 dark:hover:border-blue-400/50 transition-all">
+                <a href="https://twitter.com/GauravKara_Koti" target="_blank" rel="noopener noreferrer" className="p-2.5 bg-slate-100 dark:bg-white/5 border border-slate-200 dark:border-white/10 rounded-xl text-slate-400 dark:text-gray-400 hover:text-blue-500 dark:hover:text-blue-400 hover:bg-slate-200 dark:hover:border-blue-400/50 transition-all">
                   <Twitter className="w-5 h-5" />
                 </a>
                 <a href="https://github.com/GauravKarakoti/SwapSmith" target="_blank" rel="noopener noreferrer" className="p-2.5 bg-slate-100 dark:bg-white/5 border border-slate-200 dark:border-white/10 rounded-xl text-slate-400 dark:text-gray-400 hover:text-gray-900 dark:hover:text-blue-400 hover:bg-slate-200 dark:hover:border-blue-400/50 transition-all">
                   <Github className="w-5 h-5" />
                 </a>
-                <a href="https://t.me/SwapSmithBot" target='_blank' rel="noopener noreferrer" className="p-2.5 bg-slate-100 dark:bg-white/5 border border-slate-200 dark:border-white/10 rounded-xl text-slate-400 dark:text-gray-400 hover:text-[#229ED9] hover:bg-slate-200 dark:hover:border-[#229ED9]/50 transition-all">
+                <a href="https://t.me/GauravKarakoti" target='_blank' rel="noopener noreferrer" className="p-2.5 bg-slate-100 dark:bg-white/5 border border-slate-200 dark:border-white/10 rounded-xl text-slate-400 dark:text-gray-400 hover:text-[#229ED9] hover:bg-slate-200 dark:hover:border-[#229ED9]/50 transition-all">
                   <MessageCircle className="w-5 h-5" />
                 </a>
               </div>

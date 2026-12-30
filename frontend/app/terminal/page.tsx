@@ -433,7 +433,7 @@ export default function TerminalPage() {
                 )}
                 <div className="flex justify-between items-center px-1">
                   <a
-                    href="https://t.me/SwapSmithBot"
+                    href="https://t.me/GauravKarakoti"
                     target="_blank"
                     rel="noopener noreferrer"
                     className="flex gap-2 items-center text-xs text-gray-500 hover:text-cyan-400 transition-colors"
