@@ -20,6 +20,7 @@ import { validateDepositAddressForNetwork } from '@/utils/addressValidation'
 import { getCoins, type Coin, type CoinNetwork } from '@/utils/sideshift-client'
 import { SIDESHIFT_CONFIG } from '../../shared/config/sideshift'
 import CopyButton from './CopyButton'
+import QuoteComparison from './QuoteComparison'
 import TransactionSecurityScanner from './TransactionSecurityScanner'
 import { type SecurityCheckResult } from '@/utils/security-scanner'
 
@@ -409,16 +410,22 @@ export default function SwapConfirmation({
             <span className="text-xl font-bold text-green-900">{quote.settleAmount}</span>
             <span className="text-sm font-medium text-green-700">{quote.settleCoin}</span>
           </div>
+          {quote.settleNetwork && (
+            <div className="text-xs text-gray-500">on {getNetworkName(quote.settleNetwork)}</div>
+          )}
         </div>
 
         <div className="pt-2">
           <div className="flex justify-between items-center text-[11px] text-gray-500 mb-1 px-1">
             <span>Deposit Address</span>
-            <CopyButton text={quote.depositAddress || ''} size="sm" variant="ghost" toastMessage="Deposit address copied!" />
+            {quote.depositAddress?.trim() && (
+              <CopyButton text={quote.depositAddress} size="sm" variant="ghost" toastMessage="Deposit address copied!" />
+            )}
           </div>
           <div className="bg-gray-50 border border-gray-200 p-2 rounded text-[10px] font-mono break-all text-gray-600">
-            {quote.depositAddress || 'Awaiting shift deposit address...'}
+            {quote.depositAddress?.trim() || 'No deposit address yet. Do not send funds.'}
           </div>
+          {!isTransactionBlocked && !isPending && !hash && !error && <QuoteComparison quote={quote} />}
         </div>
 
         {quote.memo && (
