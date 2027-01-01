@@ -67,8 +67,8 @@
     "jest": "^30.5.2",
     "jest-environment-jsdom": "^30.5.2",
     "tailwindcss": "^4",
-    "ts-jest": "^29.4.16",
-    "typescript": "^5"
+    "ts-jest": "^29.4.6",
+    "typescript": "^7"
   },
   "overrides": {
     "@types/react": "19.3.4",
