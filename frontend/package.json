@@ -58,7 +58,7 @@
     "@types/node": "^26",
     "@types/react": "19.3.4",
     "@types/react-dom": "19.3.0",
-    "@vitejs/plugin-react": "^5.1.4",
+    "@vitejs/plugin-react": "^6.4.0",
     "@vitest/coverage-v8": "^5.1.2",
     "baseline-browser-mapping": "^2.11.46",
     "eslint": "^9.18.0",
