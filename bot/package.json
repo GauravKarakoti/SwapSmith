@@ -22,7 +22,7 @@
   "type": "commonjs",
   "dependencies": {
     "@neondatabase/serverless": "^1.0.2",
-    "@sentry/node": "^10.39.0",
+    "@sentry/node": "^11.29.0",
     "axios": "^1.13.5",
     "better-sqlite3": "^12.4.1",
     "cors": "^2.8.6",
