@@ -30,7 +30,7 @@
     "lucide-react": "^0.544.0",
     "matter-js": "^0.20.0",
     "mongoose": "^9.13.7",
-    "motion": "^12.33.0",
+    "motion": "^15.0.3",
     "next": "16.5.3",
     "node-cron": "^4.7.0",
     "openai": "^5.19.1",
