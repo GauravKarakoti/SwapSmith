@@ -62,9 +62,9 @@
     "@vitest/coverage-v8": "^5.1.2",
     "baseline-browser-mapping": "^2.11.46",
     "eslint": "^9.18.0",
-    "eslint-config-next": "^16.1.0",
+    "eslint-config-next": "^16.5.3",
     "tailwindcss": "^4",
-    "typescript": "^7"
+    "typescript": "~6.0.0"
   },
   "overrides": {
     "@types/react": "19.3.4",
