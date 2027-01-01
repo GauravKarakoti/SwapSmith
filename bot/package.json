@@ -24,7 +24,7 @@
     "@neondatabase/serverless": "^1.0.2",
     "@sentry/node": "^11.29.0",
     "axios": "^1.13.5",
-    "better-sqlite3": "^12.4.1",
+    "better-sqlite3": "^13.2.0",
     "cors": "^2.8.6",
     "dotenv": "^18.0.10",
     "drizzle-orm": "^0.45.1",
