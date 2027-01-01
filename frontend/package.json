@@ -61,7 +61,7 @@
     "@vitejs/plugin-react": "^6.4.0",
     "@vitest/coverage-v8": "^5.1.2",
     "baseline-browser-mapping": "^2.11.46",
-    "eslint": "^9.18.0",
+    "eslint": "^10.17.0",
     "eslint-config-next": "^16.5.3",
     "tailwindcss": "^4",
     "typescript": "~6.0.0"
