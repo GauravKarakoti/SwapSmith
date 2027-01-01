@@ -1,5 +1,5 @@
 # Stage 1: Install dependencies
-FROM node:20-slim AS deps
+FROM node:26-slim AS deps
 WORKDIR /usr/src/app
 
 RUN apt-get update && apt-get install -y \
@@ -17,7 +17,7 @@ WORKDIR /usr/src/app/bot
 RUN npm ci
 
 # Stage 2: Build shared and bot
-FROM node:20-slim AS builder
+FROM node:26-slim AS builder
 WORKDIR /usr/src/app
 
 COPY --from=deps /usr/src/app/shared/node_modules ./shared/node_modules
@@ -33,7 +33,7 @@ RUN npm run build
 RUN npm prune --production
 
 # Stage 3: Runtime
-FROM node:20-slim AS runner
+FROM node:26-slim AS runner
 WORKDIR /usr/src/app/bot
 
 ENV NODE_ENV=production
