@@ -1,6 +1,6 @@
 import { render, screen } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
-import { vi } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 
 /**
  * Basic test to verify Vitest is configured properly
