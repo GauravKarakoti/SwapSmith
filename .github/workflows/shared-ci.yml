@@ -5,9 +5,17 @@ on:
     branches: [main]
     paths:
       - "shared/**"
+      - "scripts/check-no-secrets.mjs"
+      - "**/.env.example"
+      - "**/.env.public"
+      - ".github/workflows/shared-ci.yml"
   pull_request:
     paths:
       - "shared/**"
+      - "scripts/check-no-secrets.mjs"
+      - "**/.env.example"
+      - "**/.env.public"
+      - ".github/workflows/shared-ci.yml"
 
 jobs:
   build-and-check:
@@ -35,3 +43,12 @@ jobs:
       - name: Type check shared library
         working-directory: shared
         run: npx tsc --noEmit
+
+      - name: Test shared schemas and validation
+        working-directory: shared
+        run: npm test
+
+      - name: Verify no secrets in repo
+        run: |
+          node scripts/check-no-secrets.mjs --self-test
+          node scripts/check-no-secrets.mjs

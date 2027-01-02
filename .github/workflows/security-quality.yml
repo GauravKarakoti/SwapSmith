@@ -59,6 +59,24 @@ jobs:
         continue-on-error: true
         run: npm audit --audit-level=high --json > bot-audit.json
 
+  secrets-scan:
+    name: Secret Scan
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '20'
+
+      - name: Verify no secrets in repo
+        run: |
+          node scripts/check-no-secrets.mjs --self-test
+          node scripts/check-no-secrets.mjs
+
   type-check:
     name: Type Checking
     runs-on: ubuntu-latest
