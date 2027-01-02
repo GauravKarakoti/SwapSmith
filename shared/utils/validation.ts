@@ -42,7 +42,9 @@ const SAFE_CHAIN_NAME_REGEX = /^[a-zA-Z0-9\-_]{1,50}$/;
  */
 export function sanitizeInput(input: string): string {
   return input
-    .replace(/[<>'"]/g, '') // Remove special chars that could cause injection
+    .replace(/[<>'";$()`]/g, '') // Remove special chars that could cause injection
+    .replace(/\bDROP\s+TABLE\b/gi, '')
+    .replace(/(?:\.\.[/\\])+/g, '') // Remove path traversal sequences
     .replace(/\x00/g, '')   // Remove null bytes
     .trim()
     .substring(0, VALIDATION_LIMITS.INPUT_MAX);
@@ -53,7 +55,7 @@ export function sanitizeInput(input: string): string {
  * Escapes special characters and adds delimiters for clarity
  */
 export function sanitizeLLMPrompt(userInput: string): string {
-  const sanitized = sanitizeInput(userInput);
+  const sanitized = sanitizeInput(userInput).replace(/\byou are now\b/gi, '');
   // Add clear delimiters for LLM to understand where user input starts/ends
   return `USER_INPUT_START: "${sanitized}" :END_USER_INPUT`;
 }
@@ -70,6 +72,8 @@ export function escapeRegex(str: string): string {
  */
 export function validateEmail(email: string): boolean {
   if (!email || email.length > VALIDATION_LIMITS.EMAIL_MAX) return false;
+  const localPart = email.split('@')[0];
+  if (!localPart || localPart.length > 64) return false;
   return SAFE_EMAIL_REGEX.test(email);
 }
 
@@ -120,9 +124,14 @@ export function validateConversationSize(messages: unknown[]): boolean {
 
 export const TokenSymbolSchema = z
   .string()
-  .max(20, 'Token symbol too long')
-  .regex(SAFE_TOKEN_SYMBOL_REGEX, 'Invalid token symbol format')
-  .transform(t => t.toUpperCase());
+  .trim()
+  .transform(t => t.toUpperCase())
+  .pipe(
+    z
+      .string()
+      .max(20, 'Token symbol too long')
+      .regex(SAFE_TOKEN_SYMBOL_REGEX, 'Invalid token symbol format')
+  );
 
 export const ChainNameSchema = z
   .string()
