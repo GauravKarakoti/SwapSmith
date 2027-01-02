@@ -5,6 +5,7 @@
   "main": "schema.ts",
   "scripts": {
     "build": "tsc",
+    "test": "vitest run",
     "db:bootstrap": "node scripts/bootstrap-migrations.js",
     "db:gen": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",

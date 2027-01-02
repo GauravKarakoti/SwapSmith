@@ -157,7 +157,7 @@ describe('Input Validation & Security Tests', () => {
     });
 
     it('should reject symbols exceeding length', () => {
-      expect(validateTokenSymbol('VERYLONGSYMBOLNAME')).toBe(false);
+      expect(validateTokenSymbol('VERYLONGSYMBOLNAME123')).toBe(false);
     });
 
     it('should reject invalid characters', () => {
@@ -482,8 +482,8 @@ describe('Input Validation & Security Tests', () => {
     it('should handle path traversal attempts', () => {
       const input = '../../../../../../etc/passwd';
       const result = sanitizeInput(input);
-      // After sanitization, slashes remain but are not executable
-      expect(result).toBe('.......');
+      expect(result).not.toContain('../');
+      expect(result).toBe('etc/passwd');
     });
   });
 

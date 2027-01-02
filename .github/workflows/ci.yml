@@ -82,6 +82,10 @@ jobs:
         working-directory: ./shared
         run: npm run build
 
+      - name: Test Shared Schemas
+        working-directory: ./shared
+        run: npm test
+
       - name: Install Bot Dependencies
         working-directory: ./bot
         run: npm ci
