@@ -13,8 +13,8 @@ const ALLOWED_ORIGINS = process.env.ALLOWED_ORIGINS
   : [
       'http://localhost:3000',
       'http://localhost:3001',
-      'https://swapsmith.ai',
-      'https://www.swapsmith.ai',
+      'https://swap-smith.vercel.app',
+      'https://www.swap-smith.vercel.app',
     ];
 
 // Custom error class for CSRF validation failures
